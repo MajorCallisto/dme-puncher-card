@@ -1,0 +1,94 @@
+# DME Puncher Card
+
+Design Brother KH260 punch cards in the browser: paint or draw on a 24-stitch card of 36 to 200 rows, start from any of the 15 factory cards, watch the fabric update in fair isle, tuck, slip, weave or thread lace, export a laser-cutter SVG of the whole card, and share a story-sized PNG.
+
+This is the same app as the live preview, packaged as a Next.js project with the server pieces the preview can't have: real email sending and a Sanity pattern library.
+
+## Run it
+
+```bash
+cp .env.example .env.local
+pnpm install
+pnpm dev             # http://localhost:3000
+```
+
+The project uses pnpm (`pnpm-lock.yaml`); Vercel picks it up from the lockfile.
+
+Everything in the editor works with no keys. Email and the library switch on when their keys are set.
+
+| Feature | Needs |
+| --- | --- |
+| Editor, knit preview, laser SVG, share images, Save / Copy / native share | nothing |
+| **Email it to me** | `RESEND_API_KEY`, `EMAIL_FROM` (a sender on a domain verified with [Resend](https://resend.com)) |
+| **Save to library**, `/patterns`, `/studio` | Sanity project id, dataset, `SANITY_WRITE_TOKEN` |
+
+Set `EMAIL_ALLOWLIST` in production. Without it, anyone who finds the site can send an email to any address.
+
+## Cards, presets and editing
+
+- **Card rows** (Card panel): 36 to 200 rows. Brother cards need at least 36 rows to loop round the reader. Shortening drops rows from the top; undo restores them.
+- **Factory cards**: the 15 cards that came with the KH260 (No 1 – No 15, 36–60 rows), read hole by hole from a scan of the Brother KH260 factory punch cards (kept locally in `reference/`, which is not in the repository). Loading one sets the row count and replaces the design; undo goes back. Exporting one reproduces the factory card: overlaid on the scan, every hole lines up.
+- **Shapes**: ⌘C / ⌘X / ⌘V copy, cut and paste the selected shape (each paste steps one stitch over and one row down), ⌘D duplicates. The shape clipboard survives reloads. With the marquee tool, ⌘C / ⌘V copy and paste punched holes instead.
+
+The editor draws the real card from the same spec as the laser file: true 4.5 × 5 mm pitch, round punched holes, feed track, loop holes, punched end rows, indented ends, guide lines through stitches 1, 9 and 17, the row-1 line, start marks, row numbers and a name tab.
+
+**Design / Factory** (bottom of the card area, or press L): Design puts row 1 at the bottom of the pattern for editing. Factory shows the holes exactly where the cut file puts them: as on Brother cards, row 1 sits seven rows above the bottom punched rows and the last seven pattern rows wrap round below it. Pencil and eraser work in both; shapes and the marquee need Design. The line tool's shortcut is now I.
+
+## Sharing
+
+The share sheet (header › Share) renders six 1080 × 1920 PNGs: Sticker, Sticker with dark type, Card and Swatch (all transparent), plus Dusk and Daylight (with backgrounds). Each one shows the app name, a crop of the live fabric, a miniature of the punch card with its holes actually cut out, and the pattern's stats.
+
+- **Instagram Story** uses the Web Share API with the PNG as a file. On iOS Safari and Android Chrome this opens the system share sheet, where Instagram is listed. Where file sharing isn't supported (most desktop browsers), it saves the PNG and tells you how to add it to a Story. A transparent PNG drops into a Story as a sticker.
+- **Copy to clipboard** writes the PNG to the clipboard (Safari and Chromium browsers).
+- **Save image** downloads the PNG.
+- **Email it to me** posts the PNG to `/api/share/email`, which sends it as an attachment through Resend. The address is remembered in the browser.
+- **More** appears where the browser can share files, and opens the system share sheet.
+
+Note: Strava's direct "post to Instagram Story" button uses Instagram's native iOS/Android API. A website can't call that, so the web version goes through the system share sheet instead. If you wrap this in a native app later, Instagram's Stories sharing API takes the same transparent PNG as a sticker.
+
+## Laser output
+
+Laser card › choose options › Download SVG. The file is in millimetres with two groups:
+
+- `#cut` (red 0.1 mm hairlines): the card outline as one closed path, every pattern hole, the feed holes on every row, the four pairs of loop holes, and the two fully punched rows at each end.
+- `#engrave` (black): guide lines through stitches 1, 9 and 17, a line under row 1, start marks, row numbers outside the right feed track and a label. "Engrave a full grid" adds a cell grid if you want one.
+
+### The card geometry
+
+Measured from 15 scanned Brother KH260 factory cards (the scan is kept locally in `reference/`, not in the repository), with the 4.5 mm column pitch as the scale. Every measurement agreed across the scans to within about ±0.1 mm.
+
+| | mm |
+| --- | --- |
+| Width (body) | 140.9 |
+| Length, 60-row pattern | 321.3 (64 rows) |
+| Column pitch / row pitch | 4.5 / 5.0 |
+| Pattern hole Ø / feed hole Ø / loop hole Ø | 3.4 / 2.9 / 3.4 |
+| Edge → feed hole centre | 13.17 each side |
+| Left feed hole → stitch 1 | 5.43 |
+| End edge → first row | 3.15 |
+| Loop holes | 7.26 outside each feed track, centred 0.5 and 2.5 rows in from each end |
+| End indent | 1.0 in on each side for 20.25 from each end, then a 1.4 step out to full width |
+| Corner radius | 2.5 |
+
+A card is the pattern rows plus two fully punched rows at each end. To join it into a loop, overlap the ends by 4 rows so both pairs of loop holes line up, then snap. The punched rows let the other end's pattern read straight through, so the repeat is seamless.
+
+**Check before the first real cut:** the row pitch. The feed holes have to mesh with the machine's sprocket wheel, and a small error adds up along the card. The scans read 4.95–4.98 mm; published figures and the overall card length point to 5.0, which is the default. Cut the **Blank test card**, measure from the first feed hole to the 61st (should be 300.0 mm), and feed it through the reader. Card spec (mm) in the laser dialog edits every value, and "Changing the width scales everything else with it" rescales the whole card from one measurement.
+
+## Code map
+
+| Path | What it is |
+| --- | --- |
+| `src/editor/engine.js` | The editor: card model, rasterizer, tools, marquee, knit renderer, laser SVG, share images. Plain DOM + Canvas, no framework. |
+| `src/editor/markup.ts` | The editor's HTML shell. |
+| `src/editor/editor.css` | Editor styles, built on the Brand system tokens in `:root`. |
+| `src/components/Editor.tsx` | Mounts the engine and sets `window.DME_SERVER` so server features switch on. |
+| `src/app/api/share/email/route.ts` | Email it to me (Resend). |
+| `src/app/api/patterns/route.ts` | Save to library (Sanity). |
+| `src/app/patterns/` | Library list, and `/patterns/[id]` to reopen a saved pattern in the editor. |
+| `sanity/` | Sanity client, `pattern` and `cardSpec` schemas; studio at `/studio`. |
+
+`engine.js` and `markup.ts` were generated from the live preview, so the two stay identical. Over time, the natural refactor is to move pieces of the engine (knit renderer, laser export, share renderer) into typed modules and the shell into React components; each is already a self-contained function.
+
+## Deploy
+
+Any Next.js host works (Vercel, Netlify, a Node server). Add the environment variables from `.env.example`, and add your site's URL to the Sanity project's CORS origins.

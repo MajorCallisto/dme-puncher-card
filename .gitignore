@@ -1,0 +1,35 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# Next.js build output
+.next/
+out/
+build/
+next-env.d.ts
+*.tsbuildinfo
+
+# environment: keep the example, never real keys
+.env
+.env*
+!.env.example
+
+# Vercel
+.vercel/
+
+# logs and debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.lighthouseci/
+
+# editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.pem
+
+# local reference material (factory card scans, design handoff copy)
+reference/

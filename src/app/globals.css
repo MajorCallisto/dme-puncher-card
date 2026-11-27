@@ -1,0 +1,6 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* The editor carries its own styles (src/editor/editor.css). Tailwind is here for the library pages. */
+.dme-root { height: 100%; }
