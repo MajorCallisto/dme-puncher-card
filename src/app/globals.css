@@ -1,6 +1,11 @@
-@tailwind base;
+/* Cascade order, weakest first: Tailwind's reset, then the editor's component styles (src/editor/editor.css),
+   then Tailwind utilities, which are unlayered and so always win. That is what lets a breakpoint class on an
+   element override the editor's base look without !important. */
+@layer preflight, editor;
+@layer preflight {
+  @tailwind base;
+}
 @tailwind components;
 @tailwind utilities;
 
-/* The editor carries its own styles (src/editor/editor.css). Tailwind is here for the library pages. */
 .dme-root { height: 100%; }

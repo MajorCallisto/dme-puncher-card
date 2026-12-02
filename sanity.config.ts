@@ -13,5 +13,6 @@ export default defineConfig({
   projectId,
   dataset,
   schema: { types: schemaTypes },
-  plugins: [structureTool(), visionTool({ defaultApiVersion: apiVersion })],
+  // Vision (a query console for the dataset) is a development tool: it is left out of production builds
+  plugins: [structureTool(), ...(process.env.NODE_ENV === "development" ? [visionTool({ defaultApiVersion: apiVersion })] : [])],
 });

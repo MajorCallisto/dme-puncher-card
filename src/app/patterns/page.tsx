@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { sanityClient } from "@sanity-root/client";
+import { sanityClient, sanityConfigured } from "@sanity-root/client";
 
 export const revalidate = 0;
 
@@ -8,7 +8,7 @@ type Row = { _id: string; title: string; _updatedAt: string };
 export default async function Patterns() {
   let rows: Row[] = [];
   try {
-    rows = await sanityClient.fetch<Row[]>(`*[_type == "pattern"] | order(_updatedAt desc){_id, title, _updatedAt}`);
+    if (sanityConfigured) rows = await sanityClient.fetch<Row[]>(`*[_type == "pattern"] | order(_updatedAt desc){_id, title, _updatedAt}`);
   } catch {
     rows = [];
   }

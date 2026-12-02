@@ -1,11 +1,34 @@
 // DME Puncher Card editor engine.
 // Generated from the live artifact so the packaged app behaves identically.
-// It is plain DOM + Canvas code: mountEditor() wires it to the markup in markup.ts.
+// It is plain DOM + Canvas code: mountEditor() wires it to the markup rendered by src/components/Editor.tsx.
+// Layout and breakpoints are Tailwind classes; the few class strings built here are scanned by Tailwind too.
 /* eslint-disable */
-let mounted = false;
-export function mountEditor() {
-  if (mounted) return; // React strict mode mounts effects twice in development
-  mounted = true;
+/* Mounting. One editor is live at a time. mountEditor() wires the engine to the shell that is in the document and returns
+   a teardown, which removes every listener, timer and animation frame the engine added, puts the shell back to the state
+   React rendered it in, and clears the window globals. Mounting twice on the same shell returns the same teardown; mounting
+   on a new shell (a client-side navigation back to the editor) tears the old one down first. All editor state lives inside
+   this function, so each mount starts clean. */
+let live = null; // { root, teardown } for the mounted editor
+export const mountEditor = () => {
+  const appRoot = document.getElementById("app");
+  if (!appRoot) return () => {};
+  if (live) { if (live.root === appRoot) return live.teardown; live.teardown(); }
+  let __p="begin";performance.mark("begin");const __m=n=>{performance.mark(n);performance.measure(__p+">"+n,__p,n);__p=n};
+  const shell = appRoot.closest(".dme-root") || document.body;
+  /* Every addEventListener below takes this signal, so one abort() removes them all (window, document, media queries, fonts). */
+  const ac = new AbortController(), sig = ac.signal;
+  let dead = false;
+  /* Timers, frames and idle callbacks are tracked so teardown can cancel them. These shadow the globals on purpose:
+     everything inside the engine that schedules work goes through them. */
+  const timers = new Set(), frames = new Set(), idles = new Set();
+  const setTimeout = (fn, ms) => { const id = window.setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
+  const clearTimeout = (id) => { timers.delete(id); window.clearTimeout(id); };
+  const requestAnimationFrame = (fn) => { const id = window.requestAnimationFrame((t) => { frames.delete(id); fn(t); }); frames.add(id); return id; };
+  /* Start-up work that is not needed for the first paint of the card waits for the browser to be idle. */
+  const whenIdle = (fn, timeout = 1500) => {
+    if (!window.requestIdleCallback) { setTimeout(fn, 80); return; } // Safari
+    const id = window.requestIdleCallback(() => { idles.delete(id); fn(); }, { timeout }); idles.add(id);
+  };
 
 /* ============ card spec & grid ============ */
 /* Brother KH260 card, measured from 15 scanned factory cards (scale from the 4.5 mm column pitch).
@@ -49,6 +72,17 @@ function bounds(l){let a=Infinity,b=Infinity,c=-Infinity,d=-Infinity;for(const p
 
 /* ============ rasterizer ============ */
 const RS=12; const rc=document.createElement("canvas"); rc.width=COLS*RS; rc.height=ROWS*RS; const rctx=rc.getContext("2d",{willReadFrequently:true});
+/* Type is punched only once its font is in. Drawing it earlier would use a stand-in font (different holes, and a slow
+   system font lookup right at start-up) and then change when the real one arrived. A text layer whose web font has not
+   loaded yet is left out of the card for that moment; when the font loads, or turns out not to be available, the card is
+   composed again with it. System fonts (Serif, Mono) count as ready at once. */
+const fontSeen=new Map(); // font shorthand -> true once it can be used
+const fontReady=l=>{const f=`${l.bold?700:400} 16px ${l.font}`;
+  if(!document.fonts||fontSeen.get(f))return true;
+  let ok=true;try{ok=document.fonts.check(f)}catch{}
+  if(ok){fontSeen.set(f,true);return true}
+  if(!fontSeen.has(f)){fontSeen.set(f,false);const done=()=>{fontSeen.set(f,true);if(!dead)compose()};document.fonts.load(f).then(done,done)}
+  return false};
 function drawLayer(ctx,l){
   const paint=p=>{if(l.fill)ctx.fill(p,"nonzero");if(l.stroke){ctx.lineWidth=l.strokeWidth;ctx.stroke(p)}};
   switch(l.kind){
@@ -56,7 +90,7 @@ function drawLayer(ctx,l){
     case"rect":{const p=new Path2D();p.rect(0,0,l.w,l.h);paint(p);return}
     case"ellipse":{const p=new Path2D();p.ellipse(0,0,Math.max(l.rx,.01),Math.max(l.ry,.01),0,0,Math.PI*2);paint(p);return}
     case"polygon":case"star":{const p=new Path2D();const pts=outline(l)[0];pts.forEach((q,i)=>i?p.lineTo(q.x,q.y):p.moveTo(q.x,q.y));p.closePath();paint(p);return}
-    case"text":{ctx.save();ctx.scale(1,-1);ctx.font=`${l.bold?700:400} ${l.size}px ${l.font}`;ctx.textBaseline="alphabetic";if(l.fill)ctx.fillText(l.text,0,0);if(l.stroke){ctx.lineWidth=l.strokeWidth;ctx.strokeText(l.text,0,0)}ctx.restore();return}
+    case"text":{if(!fontReady(l))return;ctx.save();ctx.scale(1,-1);ctx.font=`${l.bold?700:400} ${l.size}px ${l.font}`;ctx.textBaseline="alphabetic";if(l.fill)ctx.fillText(l.text,0,0);if(l.stroke){ctx.lineWidth=l.strokeWidth;ctx.strokeText(l.text,0,0)}ctx.restore();return}
     case"svg":{const sc=l.w/l.viewBox.w,h=l.viewBox.h*sc;ctx.save();ctx.translate(0,h);ctx.scale(sc,-sc);ctx.translate(-l.viewBox.x,-l.viewBox.y);ctx.lineWidth=l.strokeWidth/sc;for(const d of l.paths){const p=new Path2D(d);if(l.fill)ctx.fill(p,"nonzero");if(l.stroke)ctx.stroke(p)}ctx.restore();return}
   }
 }
@@ -66,11 +100,11 @@ function rasterize(){
   const dxs=[0];if(S.tiling.left)dxs.push(COLS);if(S.tiling.right)dxs.push(-COLS);
   const dys=[0];if(S.tiling.bottom)dys.push(ROWS);if(S.tiling.top)dys.push(-ROWS);
   for(const l of S.layers){if(!l.visible)continue;for(const dx of dxs)for(const dy of dys){ctx.save();ctx.setTransform(RS,0,0,-RS,0,ROWS*RS);ctx.translate(l.transform.x+dx,l.transform.y+dy);ctx.rotate(rad(l.transform.rotation));ctx.scale(l.transform.scaleX,l.transform.scaleY);drawLayer(ctx,l);ctx.restore()}}
-  const img=ctx.getImageData(0,0,rc.width,rc.height).data;
+  __m("ras-drawn");const img=ctx.getImageData(0,0,rc.width,rc.height).data;__m("ras-read");
   for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){const px=c*RS+RS/2|0,py=(ROWS-1-r)*RS+RS/2|0;g[r*COLS+c]=img[(py*rc.width+px)*4+3]>127?1:0}
   return g;
 }
-function compose(){saveSoon();const v=rasterize();const out=newGrid();for(let i=0;i<out.length;i++)out[i]=(S.raster[i]|v[i])?1:0;S.composite=out;render();}
+function compose(){saveSoon();__m("c0");const v=rasterize();__m("rasterized");const out=newGrid();for(let i=0;i<out.length;i++)out[i]=(S.raster[i]|v[i])?1:0;S.composite=out;render();}
 function pushHistory(){S.history.push({rows:ROWS,raster:new Uint8Array(S.raster),layers:JSON.parse(JSON.stringify(S.layers))});if(S.history.length>40)S.history.shift()}
 
 /* ============ card svg: the real KH260 card, drawn from SPEC ============ */
@@ -134,7 +168,7 @@ function buildCard(){
   document.getElementById("layoutDesign")?.classList.toggle("on",!S.factory);document.getElementById("layoutFactory")?.classList.toggle("on",S.factory);
 }
 const holeEls=new Map();
-function render(){
+const render=()=>{
   // holes: add/remove so each new hole animates in
   const want=new Set();
   for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){if(!S.composite[r*COLS+c])continue;const k=c+","+r;want.add(k);
@@ -160,8 +194,8 @@ function render(){
   // stats, layers, knit
   let n=0;for(let i=0;i<S.composite.length;i++)n+=S.composite[i];
   document.getElementById("stHoles").textContent=n;document.getElementById("stLayers").textContent=S.layers.length;
-  renderLayers();if(!drag&&!S.booting)drawKnitNow();a11yRender();
-}
+  renderLayers();if(!drag&&!S.booting)drawKnitNow();a11yRender();syncPenbar();
+};
 function ripple(c,r){const g=el("circle",{cx:c+.5,cy:dispRow(r)+.5,r:.5,class:"ring"});gRings.append(g);setTimeout(()=>g.remove(),700)}
 
 /* ============ pointer tools ============ */
@@ -199,7 +233,7 @@ card.addEventListener("pointerdown",e=>{
       if(near({x:b.x+b.w/2,y:b.y+b.h+2})){pushHistory();drag={kind:"rotate",start:p,id:sel.id,t0:{...sel.transform},b0:b};return}}
     const h=hit(p);S.sel=h?h.id:null;if(h){pushHistory();drag={kind:"move",start:p,id:h.id,t0:{...h.transform}}}render();return}
   drag={kind:"shape",start:snap(p),last:snap(p)};
-});
+},{signal:sig});
 function ghost(p){gGhost.innerHTML="";if(!p||!(S.tool==="pencil"||S.tool==="eraser"))return;const c=Math.floor(p.x),r=Math.floor(p.y);if(c<0||r<0||c>=COLS||r>=ROWS)return;gGhost.append(el("circle",{cx:c+.5,cy:r+.5,r:.4,class:"ghost"+(S.tool==="eraser"?" erase":"")}))}
 card.addEventListener("pointermove",e=>{
   const p=toCard(e);hover=p;ghost(p);
@@ -212,8 +246,8 @@ card.addEventListener("pointermove",e=>{
   if(drag.kind==="scale"){const fx=Math.max(.05,(p.x-drag.b0.x)/Math.max(drag.b0.w,.01)),fy=Math.max(.05,(p.y-drag.b0.y)/Math.max(drag.b0.h,.01));const f=e.shiftKey?Math.max(fx,fy):null;l.transform.scaleX=drag.t0.scaleX*(f??fx);l.transform.scaleY=drag.t0.scaleY*(f??fy);compose();return}
   if(drag.kind==="rotate"){const cx=drag.b0.x+drag.b0.w/2,cy=drag.b0.y+drag.b0.h/2;const a0=Math.atan2(drag.start.y-cy,drag.start.x-cx),a1=Math.atan2(p.y-cy,p.x-cx);let deg=drag.t0.rotation+(a1-a0)*180/Math.PI;if(e.shiftKey)deg=Math.round(deg/15)*15;l.transform.rotation=deg;compose();return}
   if(drag.kind==="shape"){drag.last=snap(p);render()}
-});
-card.addEventListener("pointerup",()=>{
+},{signal:sig});
+const endDrag=()=>{
   if(!drag)return;
   const wasDrag=drag;
   if(drag.kind==="shape"){const a=drag.start,b=drag.last,x=Math.min(a.x,b.x),y=Math.min(a.y,b.y),w=Math.abs(b.x-a.x),h=Math.abs(b.y-a.y);drag=null;
@@ -225,13 +259,15 @@ card.addEventListener("pointerup",()=>{
       if(S.tool==="star")addLayer({...base("Star"),kind:"star",points:5,outer:Math.min(w,h)/2,inner:Math.min(w,h)/4.5,transform:tc})}
     render();drawKnitNow();return}
   drag=null;render();if(wasDrag.kind!=="shape"&&wasDrag.kind!=="marq")drawKnitNow();
-});
-card.addEventListener("pointerleave",()=>{hover=null;ghost(null)});
+};
+card.addEventListener("pointerup",endDrag,{signal:sig});card.addEventListener("pointercancel",endDrag,{signal:sig}); // a touch can be cancelled by the system
+card.addEventListener("pointerleave",()=>{hover=null;ghost(null)},{signal:sig});
 function penFinish(closed){if(S.pen.length<2){S.pen=[];render();return}const pts=S.pen;S.pen=[];addLayer({...base("Pen path",{fill:closed&&S.fill,stroke:S.stroke||!closed}),kind:"path",points:pts,closed})}
-function toggleFocus(){document.getElementById("app").classList.toggle("focus");setTimeout(centreCard,460);saveSoon()}
+const toggleFocus=()=>{if(PHONE.matches){sheetIsOpen()?closeSheet():openSheet();return}document.getElementById("app").classList.toggle("focus");setTimeout(centreCard,460);saveSoon()};
 document.getElementById("focusBtn").onclick=toggleFocus;
 window.addEventListener("keydown",e=>{
   if(e.target.tagName==="INPUT"||e.target.tagName==="SELECT"||e.target.tagName==="TEXTAREA")return;
+  if(dialogOpen())return; // the laser and share dialogs are modal: shortcuts for the card behind them wait
   if(e.key==="f"&&!(e.metaKey||e.ctrlKey||e.altKey)){toggleFocus();return}
   if(S.tool==="pen"){if(e.key==="Enter")penFinish(!e.shiftKey);if(e.key==="Escape"){S.pen=[];render()}}
   const mod=e.metaKey||e.ctrlKey,k=e.key.toLowerCase();
@@ -247,7 +283,7 @@ window.addEventListener("keydown",e=>{
   if(e.key==="+"||e.key==="=")setZoom(S.zoom*1.2);if(e.key==="-")setZoom(S.zoom/1.2);if(e.key==="0")fitZoom();
   if((e.metaKey||e.ctrlKey)&&e.key==="z"){e.preventDefault();undo()}
   if(S.sel&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();const l=S.layers.find(x=>x.id===S.sel);const d=e.shiftKey?5:.5;if(e.key==="ArrowLeft")l.transform.x-=d;if(e.key==="ArrowRight")l.transform.x+=d;if(e.key==="ArrowUp")l.transform.y+=d;if(e.key==="ArrowDown")l.transform.y-=d;compose()}
-});
+},{signal:sig});
 
 /* ============ copy / paste vector layers ============ */
 S.layerClip=null;S.pasteN=0;
@@ -269,24 +305,26 @@ const ICON={
 };
 const TOOLS=[["hand","Hand","Drag to move around the card. Space+drag or the middle mouse button pans with any tool."],["select","Select","Click a shape to select it. Drag to move; the corner handle scales (hold Shift for uniform); the stem handle rotates (Shift snaps to 15°). Arrow keys nudge. ⌘C / ⌘X / ⌘V copy, cut and paste shapes; ⌘D duplicates."],["marquee","Marquee","Drag to select a block of hand-punched holes. Drag inside it to move them (edges wrap); arrow keys nudge; Delete clears; ⌘C / ⌘V copy and paste."],["pencil","Pencil","Paint holes by hand. Drag to draw."],["eraser","Eraser","Erase hand-painted holes."],
   ["pen","Pen","Click to place points. Double-click or Enter closes the shape, Shift+Enter leaves it open, Esc cancels."],["line","Line","Drag a straight line."],["rect","Rect","Drag a box."],["ellipse","Ellipse","Drag a box; the ellipse fits inside."],["polygon","Poly","Drag a box; set the sides in the layer panel."],["star","Star","Drag a box; set the points and inner radius in the layer panel."],["text","Type","Click to place type, then edit it in the layer panel."]];
-const rail=document.getElementById("rail");
-for(const[id,label,hint]of TOOLS){const b=document.createElement("button");b.className="tool";b.dataset.tool=id;b.innerHTML=`<svg viewBox="0 0 24 24">${ICON[id]}</svg><small>${label}</small>`;b.title=hint+` (${Object.entries({h:"hand",v:"select",m:"marquee",b:"pencil",e:"eraser",p:"pen",i:"line",r:"rect",o:"ellipse",g:"polygon",s:"star",t:"text"}).find(x=>x[1]===id)[0].toUpperCase()})`;b.onclick=()=>setTool(id);rail.append(b)}
-rail.append(document.createElement("hr"));
-const up=document.createElement("button");up.className="tool yellow";up.innerHTML=`<svg viewBox="0 0 24 24">${ICON.upload}</svg><small>SVG</small>`;up.title="Upload a vector file";up.onclick=()=>document.getElementById("svgfile").click();rail.append(up);
-const hb=document.createElement("button");hb.className="tool";hb.innerHTML=`<svg viewBox="0 0 24 24">${ICON.help}</svg><small>Show tips</small>`;hb.onclick=()=>setHint(true);rail.append(hb);
-function setHint(on){document.getElementById("hint").classList.toggle("off",!on);hb.style.display=on?"none":"";try{localStorage.setItem("pcs-hint",on?"1":"0")}catch{}}
+/* Phone: the rail is a grid along the bottom, so tools are 44px targets and the hover labels go. */
+const TOOL_CLS="tool phone:h-11 phone:w-auto phone:min-w-11 phone:rounded-xl phone:[&_small]:hidden phone:[&_svg]:size-[21px]";
+__m("pre-rail");const rail=document.getElementById("rail");
+for(const[id,label,hint]of TOOLS){const b=document.createElement("button");b.className=TOOL_CLS;b.dataset.tool=id;b.setAttribute("aria-label",label);b.innerHTML=`<svg viewBox="0 0 24 24">${ICON[id]}</svg><small>${label}</small>`;b.title=hint+` (${Object.entries({h:"hand",v:"select",m:"marquee",b:"pencil",e:"eraser",p:"pen",i:"line",r:"rect",o:"ellipse",g:"polygon",s:"star",t:"text"}).find(x=>x[1]===id)[0].toUpperCase()})`;b.onclick=()=>setTool(id);rail.append(b)}
+const railRule=document.createElement("hr");railRule.className="phone:hidden";rail.append(railRule);
+const up=document.createElement("button");up.className=TOOL_CLS+" yellow";up.setAttribute("aria-label","Upload SVG");up.innerHTML=`<svg viewBox="0 0 24 24">${ICON.upload}</svg><small>SVG</small>`;up.title="Upload a vector file";up.onclick=()=>document.getElementById("svgfile").click();rail.append(up);
+const hb=document.createElement("button");hb.className=TOOL_CLS;hb.setAttribute("aria-label","Show tips");hb.innerHTML=`<svg viewBox="0 0 24 24">${ICON.help}</svg><small>Show tips</small>`;hb.onclick=()=>setHint(true);rail.append(hb);
+const setHint=on=>{document.getElementById("hint").classList.toggle("off",!on);hb.classList.toggle("hidden",on);try{localStorage.setItem("pcs-hint",on?"1":"0")}catch{}};
 document.getElementById("hintClose").onclick=()=>setHint(false);
 try{setHint(localStorage.getItem("pcs-hint")!=="0")}catch{setHint(true)}
-function setTool(t){if(S.factory&&!["pencil","eraser","hand"].includes(t)){setLayout(false);toast("Back to design layout to use that tool")}S.tool=t;S.pen=[];if(t!=="marquee")S.marq=null;document.querySelectorAll(".tool[data-tool]").forEach(b=>b.classList.toggle("on",b.dataset.tool===t));const T=TOOLS.find(x=>x[0]===t);document.getElementById("hintText").innerHTML=`<b style="font-weight:500;color:var(--blue)">${T[1]}</b> &nbsp; ${T[2]}`;card.style.cursor=t==="hand"?"grab":t==="select"?"default":t==="pencil"||t==="eraser"?"none":"crosshair";stage.classList.toggle("hand",t==="hand");ghost(hover);render()}
+const setTool=t=>{if(S.factory&&!["pencil","eraser","hand"].includes(t)){setLayout(false);toast("Back to design layout to use that tool")}S.tool=t;S.pen=[];if(t!=="marquee")S.marq=null;document.querySelectorAll(".tool[data-tool]").forEach(b=>{const on=b.dataset.tool===t;b.classList.toggle("on",on);b.setAttribute("aria-pressed",on)});const T=TOOLS.find(x=>x[0]===t);document.getElementById("hintText").innerHTML=`<b class="font-medium text-brand-blue">${T[1]}</b> &nbsp; ${T[2]}`;card.style.cursor=t==="hand"?"grab":t==="select"?"default":t==="pencil"||t==="eraser"?"none":"crosshair";stage.classList.toggle("hand",t==="hand");ghost(hover);render()};
 
 /* ============ panning ============ */
 let pan=null,spaceDown=false;
-window.addEventListener("keydown",e=>{if(e.code==="Space"&&!e.target.closest("input,select,textarea,button,a,summary,[role=tab]")){spaceDown=true;e.preventDefault()}});
-window.addEventListener("keyup",e=>{if(e.code==="Space")spaceDown=false});
-document.querySelector(".stage").addEventListener("pointerdown",e=>{const st=e.currentTarget;if(e.target.closest(".hint,.zoom,.marqbar"))return;if(e.button===1||spaceDown||S.tool==="hand"||!card.contains(e.target)){pan={x:e.clientX,y:e.clientY,sl:st.scrollLeft,st:st.scrollTop,cur:card.style.cursor};card.style.cursor="grabbing";st.classList.add("panning");gGhost.innerHTML="";st.setPointerCapture(e.pointerId);e.preventDefault();e.stopPropagation()}},true);
-document.querySelector(".stage").addEventListener("pointermove",e=>{if(!pan)return;const st=e.currentTarget;st.scrollLeft=pan.sl-(e.clientX-pan.x);st.scrollTop=pan.st-(e.clientY-pan.y);e.stopPropagation()},true);
+window.addEventListener("keydown",e=>{if(e.code==="Space"&&!e.target.closest("input,select,textarea,button,a,summary,[role=tab]")){spaceDown=true;e.preventDefault()}},{signal:sig});
+window.addEventListener("keyup",e=>{if(e.code==="Space")spaceDown=false},{signal:sig});
+document.querySelector(".stage").addEventListener("pointerdown",e=>{const st=e.currentTarget;if(e.target.closest(".hint,.zoom,.ctxbar"))return;if(e.button===1||spaceDown||S.tool==="hand"||!card.contains(e.target)){pan={x:e.clientX,y:e.clientY,sl:st.scrollLeft,st:st.scrollTop,cur:card.style.cursor};card.style.cursor="grabbing";st.classList.add("panning");gGhost.innerHTML="";st.setPointerCapture(e.pointerId);e.preventDefault();e.stopPropagation()}},{capture:true,signal:sig});
+document.querySelector(".stage").addEventListener("pointermove",e=>{if(!pan)return;const st=e.currentTarget;st.scrollLeft=pan.sl-(e.clientX-pan.x);st.scrollTop=pan.st-(e.clientY-pan.y);e.stopPropagation()},{capture:true,signal:sig});
 const endPan=e=>{if(!pan)return;card.style.cursor=pan.cur;pan=null;e.currentTarget.classList.remove("panning")};
-document.querySelector(".stage").addEventListener("pointerup",endPan,true);document.querySelector(".stage").addEventListener("pointercancel",endPan,true);
+document.querySelector(".stage").addEventListener("pointerup",endPan,{capture:true,signal:sig});document.querySelector(".stage").addEventListener("pointercancel",endPan,{capture:true,signal:sig});
 
 /* ============ layout ============ */
 function setLayout(f){if(S.factory===f)return;S.factory=f;S.marq=null;if(f&&!["pencil","eraser","hand"].includes(S.tool)){S.tool="pencil";document.querySelectorAll(".tool[data-tool]").forEach(b=>b.classList.toggle("on",b.dataset.tool==="pencil"))}buildCard();render();toast(f?"Factory layout: as cut. Pencil and eraser only.":"Design layout")}
@@ -294,12 +332,28 @@ document.getElementById("layoutDesign").onclick=()=>setLayout(false);document.ge
 
 /* ============ zoom ============ */
 S.zoom=1;const stage=document.querySelector(".stage");
-function setZoom(z){const b=document.getElementById("board");const fx=(stage.scrollLeft+stage.clientWidth/2)/Math.max(1,b.scrollWidth),fy=(stage.scrollTop+stage.clientHeight/2)/Math.max(1,b.scrollHeight);S.zoom=Math.max(.2,Math.min(4,z));card.setAttribute("width",W*S.zoom);card.setAttribute("height",H*S.zoom);stage.scrollLeft=fx*b.scrollWidth-stage.clientWidth/2;stage.scrollTop=fy*b.scrollHeight-stage.clientHeight/2;document.getElementById("zPct").value=Math.round(S.zoom*100)+"%"}
-document.getElementById("zPct").addEventListener("change",e=>{const v=parseFloat(e.target.value);if(v>0)setZoom(v/100);else setZoom(S.zoom)});
-function fitZoom(){const avail=stage.clientHeight-120;setZoom(avail/H);centreCard()}
-function centreCard(){requestAnimationFrame(()=>{const b=document.getElementById("board");stage.scrollLeft=(b.scrollWidth-stage.clientWidth)/2;stage.scrollTop=Math.max(0,(b.scrollHeight-stage.clientHeight)/2-120)})}
+/* 5% is low enough for a 200 row card to fit a phone held sideways. */
+const setZoom=z=>{const b=document.getElementById("board");const fx=(stage.scrollLeft+stage.clientWidth/2)/Math.max(1,b.scrollWidth),fy=(stage.scrollTop+stage.clientHeight/2)/Math.max(1,b.scrollHeight);S.zoom=Math.max(.05,Math.min(4,z));card.setAttribute("width",W*S.zoom);card.setAttribute("height",H*S.zoom);stage.scrollLeft=fx*b.scrollWidth-stage.clientWidth/2;stage.scrollTop=fy*b.scrollHeight-stage.clientHeight/2;document.getElementById("zPct").value=Math.round(S.zoom*100)+"%"};
+document.getElementById("zPct").addEventListener("change",e=>{const v=parseFloat(e.target.value);if(v>0)setZoom(v/100);else setZoom(S.zoom)},{signal:sig});
+/* The `tablet`, `phone` and `phone-landscape` screens in tailwind.config.ts. Keep these queries in step with them. */
+const TABLET=matchMedia("(max-width:1100px)"),PHONE=matchMedia("(max-width:900px)"),LOW=matchMedia("(max-height:520px)");
+/* On a tablet or phone the tips, zoom bar and (on a phone) the header and tool rail float over the stage. The card is fitted
+   to the space they leave, measured from where those elements really are, so none of them sits on top of it. */
+const cardSpace=()=>{
+  if(!TABLET.matches)return null;
+  const box=n=>n.getBoundingClientRect(),vw=stage.clientWidth,vh=stage.clientHeight;
+  const head=box(document.querySelector("#app>header")),hint=box(document.getElementById("hint")),zoom=box(document.getElementById("zoom")),tools=box(rail);
+  if(!PHONE.matches){const st=box(stage);return{l:st.left+12,t:Math.max(st.top,hint.height?hint.bottom:0)+10,r:st.right-12,b:zoom.top-10}}
+  if(LOW.matches)return{l:tools.right+10,t:head.bottom-4,r:Math.min(vw-10,zoom.left-10),b:vh-8}; // tools down the left, zoom bar bottom right
+  return{l:12,t:Math.max(head.bottom-8,hint.height?hint.bottom+10:0),r:vw-12,b:Math.min(zoom.top,tools.top)-10};
+};
+const fitZoom=()=>{const s=cardSpace();setZoom(s?Math.min((s.b-s.t)/H,(s.r-s.l)/W):(stage.clientHeight-120)/H);centreCard()};
+const centreCard=()=>{requestAnimationFrame(()=>{const s=cardSpace();
+  // layout offsets, not the on-screen box: the card's entrance animation moves that box while it plays
+  if(s){const w=card.parentElement,st=stage.getBoundingClientRect();stage.scrollLeft=w.offsetLeft+w.offsetWidth/2-((s.l+s.r)/2-st.left);stage.scrollTop=w.offsetTop+w.offsetHeight/2-((s.t+s.b)/2-st.top);return}
+  const b=document.getElementById("board");stage.scrollLeft=(b.scrollWidth-stage.clientWidth)/2;stage.scrollTop=Math.max(0,(b.scrollHeight-stage.clientHeight)/2-120)})};
 document.getElementById("zIn").onclick=()=>setZoom(S.zoom*1.2);document.getElementById("zOut").onclick=()=>setZoom(S.zoom/1.2);document.getElementById("zFit").onclick=fitZoom;
-stage.addEventListener("wheel",e=>{if(!(e.ctrlKey||e.metaKey))return;e.preventDefault();setZoom(S.zoom*(e.deltaY<0?1.1:1/1.1))},{passive:false});
+stage.addEventListener("wheel",e=>{if(!(e.ctrlKey||e.metaKey))return;e.preventDefault();setZoom(S.zoom*(e.deltaY<0?1.1:1/1.1))},{passive:false,signal:sig});
 
 /* ============ svg upload ============ */
 document.getElementById("svgfile").addEventListener("change",async e=>{
@@ -313,21 +367,21 @@ document.getElementById("svgfile").addEventListener("change",async e=>{
   doc.querySelectorAll("polygon,polyline").forEach(p=>{const pts=(p.getAttribute("points")||"").trim();if(pts)paths.push("M"+pts.replace(/\s+/g," L")+(p.tagName==="polygon"?"Z":""))});
   if(!paths.length){toast("No paths found in that SVG");return}
   addLayer({...base(f.name.replace(/\.svg$/i,"")),kind:"svg",paths,viewBox,w:12,transform:{x:6,y:22,scaleX:1,scaleY:1,rotation:0}});
-});
+},{signal:sig});
 
 /* ============ layers panel ============ */
-function renderLayers(){
+const renderLayers=()=>{
   const list=document.getElementById("layerList");list.innerHTML="";
   if(!S.layers.length){list.innerHTML='<div class="layer empty">No vector layers yet. Hand-painted holes sit underneath every layer.</div>'}
   [...S.layers].reverse().forEach(l=>{const d=document.createElement("div");d.className="layer"+(l.id===S.sel?" sel":"");
-    d.innerHTML=`<input type="checkbox" ${l.visible?"checked":""} title="Visible"><button class="nm"></button><button title="Up">↑</button><button title="Down">↓</button><button title="Delete">×</button>`;
+    d.innerHTML=`<label class="contents phone:grid phone:size-11 phone:flex-none phone:place-items-center"><input type="checkbox" ${l.visible?"checked":""} title="Visible" aria-label="Visible"></label><button class="nm"></button><button title="Up">↑</button><button title="Down">↓</button><button title="Delete">×</button>`;
     d.querySelector(".nm").textContent=l.name;
     d.querySelector("input").onchange=e=>{l.visible=e.target.checked;compose()};
     d.querySelector(".nm").onclick=()=>{S.sel=l.id;render()};
     const bs=d.querySelectorAll("button");bs[1].onclick=()=>moveLayer(l.id,1);bs[2].onclick=()=>moveLayer(l.id,-1);bs[3].onclick=()=>removeLayer(l.id);
     list.append(d)});
   renderProps();
-}
+};
 function moveLayer(id,dir){const i=S.layers.findIndex(l=>l.id===id),j=i+dir;if(i<0||j<0||j>=S.layers.length)return;[S.layers[i],S.layers[j]]=[S.layers[j],S.layers[i]];compose()}
 function removeLayer(id){pushHistory();S.layers=S.layers.filter(l=>l.id!==id);if(S.sel===id)S.sel=null;compose()}
 function num(label,val,on,step=.5,full=false){const w=document.createElement("label");w.className="f"+(full?" full":"");w.innerHTML=`${label}<input type="number" step="${step}">`;const i=w.querySelector("input");i.value=+(+val).toFixed(2);i.onchange=()=>on(parseFloat(i.value)||0);return w}
@@ -359,7 +413,7 @@ function renderProps(){
 }
 
 /* ============ knit preview ============ */
-const kc=document.getElementById("knit"),kctx=kc.getContext("2d");
+__m("pre-kc");const kc=document.getElementById("knit"),kctx=kc.getContext("2d");__m("kc");
 let knitTimer=null;
 function shade(hex,amt){const n=parseInt(hex.slice(1),16);let r=n>>16,g=n>>8&255,b=n&255;const f=v=>Math.max(0,Math.min(255,Math.round(v+(amt>0?(255-v)*amt:v*amt))));return `rgb(${f(r)},${f(g)},${f(b)})`}
 const TECH={
@@ -370,7 +424,14 @@ const TECH={
   lace:"Main is the thick yarn and Contrast the fine thread. Needles under punched squares knit both together; blank squares knit the thread on its own, so those areas are see-through, with the thick yarn floating behind. Check the polarity against the KH260 manual before relying on it."
 };
 S.knit.tech="fairisle";S.fz=1;
-function drawKnitNow(){
+/* On a phone the preview is only on screen while the Fabric group of the bottom sheet is open. Drawing it is the costliest
+   thing the editor does, so while it is out of sight a change just marks it stale; it is drawn when it comes into view
+   (showPanels, the share dialog, or the window growing past the phone breakpoint). */
+let knitStale=false;
+const knitHidden=()=>PHONE.matches&&!(sheetIsOpen()&&side.dataset.sheet==="fabric");
+const drawKnitNow=force=>{
+  if(force!==true&&knitHidden()){knitStale=true;return}
+  knitStale=false;
   const o=S.knit,dpr=2,Wk=820*dpr,sw=Wk/o.needles,sh=sw*(o.tech==="slip"?.74:.82);kc.width=Wk;kc.height=Math.round(sh*o.rows);
   const pal={};for(const c of[o.main,o.contrast])pal[c]={base:shade(c,-.16),mid:c,hi:shade(c,.45),deep:shade(c,-.3),sheer:shade(c,.5)};
   const M=pal[o.main],C=pal[o.contrast];
@@ -394,7 +455,7 @@ function drawKnitNow(){
   if(o.repeats){kctx.strokeStyle="rgba(0,0,0,.35)";kctx.lineWidth=dpr;kctx.setLineDash([6,6]);for(let n=off%COLS;n<=o.needles;n+=COLS){kctx.beginPath();kctx.moveTo(n*sw,0);kctx.lineTo(n*sw,kc.height);kctx.stroke()}for(let r=0;r<=o.rows;r+=ROWS){const y=kc.height-r*sh;kctx.beginPath();kctx.moveTo(0,y);kctx.lineTo(kc.width,y);kctx.stroke()}kctx.setLineDash([])}
   const f=document.getElementById("fabric");f.classList.remove("knit");void f.offsetWidth;f.classList.add("knit");
   document.getElementById("techNote").textContent=TECH[o.tech];applyFz(true);saveSoon();
-}
+};
 /* One stocking stitch: a V of two plump leaning loops in one yarn, shaded by itself. The loop tops rise into the row above. */
 function stitch(ctx,x,y,w,h,p){
   const rise=h*.28;
@@ -440,12 +501,12 @@ function applyFz(keep){const fs=document.getElementById("fscroll");const cw=fs.c
 function fitFz(){const fs=document.getElementById("fscroll");const ratio=kc.height/Math.max(1,kc.width);S.fz=Math.min(1,fs.clientHeight/(fs.clientWidth*ratio));applyFz(false);saveSoon()}
 function setFz(z){S.fz=Math.max(.1,Math.min(8,z));applyFz(true);saveSoon()}
 document.getElementById("fzIn").onclick=()=>setFz(S.fz*1.25);document.getElementById("fzOut").onclick=()=>setFz(S.fz/1.25);document.getElementById("fzFit").onclick=fitFz;
-document.getElementById("fzPct").addEventListener("change",e=>{const v=parseFloat(e.target.value);if(v>0)setFz(v/100);else applyFz()});
+document.getElementById("fzPct").addEventListener("change",e=>{const v=parseFloat(e.target.value);if(v>0)setFz(v/100);else applyFz()},{signal:sig});
 document.querySelectorAll("#tech [data-t]").forEach(b=>b.onclick=()=>{S.knit.tech=b.dataset.t;document.querySelectorAll("#tech [data-t]").forEach(x=>x.classList.toggle("on",x===b));drawKnitNow()});
-(()=>{const fs=document.getElementById("fscroll");let pp=null;fs.addEventListener("pointerdown",e=>{pp={x:e.clientX,y:e.clientY,l:fs.scrollLeft,t:fs.scrollTop};fs.classList.add("panning");fs.setPointerCapture(e.pointerId)});fs.addEventListener("pointermove",e=>{if(!pp)return;fs.scrollLeft=pp.l-(e.clientX-pp.x);fs.scrollTop=pp.t-(e.clientY-pp.y)});const end=()=>{pp=null;fs.classList.remove("panning")};fs.addEventListener("pointerup",end);fs.addEventListener("pointercancel",end);fs.addEventListener("wheel",e=>{if(e.ctrlKey||e.metaKey){e.preventDefault();setFz(S.fz*(e.deltaY<0?1.1:1/1.1))}},{passive:false})})();
+(()=>{const fs=document.getElementById("fscroll");let pp=null;fs.addEventListener("pointerdown",e=>{pp={x:e.clientX,y:e.clientY,l:fs.scrollLeft,t:fs.scrollTop};fs.classList.add("panning");fs.setPointerCapture(e.pointerId)},{signal:sig});fs.addEventListener("pointermove",e=>{if(!pp)return;fs.scrollLeft=pp.l-(e.clientX-pp.x);fs.scrollTop=pp.t-(e.clientY-pp.y)},{signal:sig});const end=()=>{pp=null;fs.classList.remove("panning")};fs.addEventListener("pointerup",end,{signal:sig});fs.addEventListener("pointercancel",end,{signal:sig});fs.addEventListener("wheel",e=>{if(e.ctrlKey||e.metaKey){e.preventDefault();setFz(S.fz*(e.deltaY<0?1.1:1/1.1))}},{passive:false,signal:sig})})();
 const syncKnit=()=>{S.knit.needles=+document.getElementById("needles").value||114;S.knit.rows=+document.getElementById("krows").value||90;S.knit.main=document.getElementById("mainc").value;S.knit.contrast=document.getElementById("contc").value;S.knit.repeats=document.getElementById("repeats").checked;drawKnitNow()};
-["needles","krows","repeats"].forEach(id=>document.getElementById(id).addEventListener("input",syncKnit));
-["mainc","contc"].forEach(id=>document.getElementById(id).addEventListener("change",syncKnit));
+["needles","krows","repeats"].forEach(id=>document.getElementById(id).addEventListener("input",syncKnit,{signal:sig}));
+["mainc","contc"].forEach(id=>document.getElementById(id).addEventListener("change",syncKnit,{signal:sig}));
 document.getElementById("swapc").onclick=()=>{const a=document.getElementById("mainc"),b=document.getElementById("contc");[a.value,b.value]=[b.value,a.value];syncKnit()};
 const YARNS=[["#fdfbf5","#00a9ef"],["#fdfbf5","#004c9b"],["#fdfbf5","#ffa300"],["#ffee00","#004c9b"],["#5bc2f4","#ffffff"],["#002d72","#ffdc00"]];
 YARNS.forEach(([m,c])=>{const b=document.createElement("button");b.className="sw";b.style.background=`linear-gradient(135deg,${m} 50%,${c} 50%)`;b.title=`${m} on ${c}`;b.onclick=()=>{document.getElementById("mainc").value=m;document.getElementById("contc").value=c;S.knit.main=m;S.knit.contrast=c;drawKnitNow()};document.getElementById("swatches").append(b)});
@@ -544,7 +605,29 @@ function laserSvg(opts){
     o.push(`</g>`)}
   o.push(`</svg>`);return o.join("\n");
 }
-const modal=document.getElementById("modal");let lastSvg="";
+/* ============ overlays: one focus handler for the laser dialog, the share dialog and the phone's bottom sheet ============ */
+/* Opening moves focus inside and remembers what had it. While an overlay is open, Tab and Shift+Tab stay inside the top one
+   wherever focus happens to be, and Escape closes it. Closing hands focus back to the opener, or to the panels button when
+   the opener is no longer on screen. */
+const overlays=[];
+const canFocus=n=>!n.disabled&&n.getClientRects().length>0&&getComputedStyle(n).visibility!=="hidden";
+const focusablesIn=box=>[...box.querySelectorAll("button,input,select,textarea,summary,a[href],[tabindex]:not([tabindex='-1'])")].filter(canFocus);
+const overlay=(box,close,first)=>{const o={box,close,opener:null,
+  opened:()=>{if(overlays.includes(o))return;o.opener=document.activeElement;overlays.push(o);const t=first();(t&&canFocus(t)?t:focusablesIn(box)[0])?.focus({preventScroll:true})},
+  closed:(restore=true)=>{const i=overlays.indexOf(o);if(i<0)return;overlays.splice(i,1);const t=o.opener;o.opener=null;if(!restore)return;
+    (t&&t.isConnected&&t!==document.body&&canFocus(t)?t:document.getElementById("focusBtn")).focus({preventScroll:true})}};
+  return o};
+const dialogOpen=()=>overlays.some(o=>o.box.classList.contains("modal"));
+window.addEventListener("keydown",e=>{const o=overlays[overlays.length-1];if(!o)return;
+  if(e.key==="Escape"){e.preventDefault();o.close();return}
+  if(e.key!=="Tab")return;
+  const f=focusablesIn(o.box);if(!f.length){e.preventDefault();return}
+  const first=f[0],last=f[f.length-1],a=document.activeElement;
+  if(!o.box.contains(a)){e.preventDefault();(e.shiftKey?last:first).focus()}
+  else if(e.shiftKey&&a===first){e.preventDefault();last.focus()}
+  else if(!e.shiftKey&&a===last){e.preventDefault();first.focus()}},{capture:true,signal:sig});
+
+__m("pre-modal");const modal=document.getElementById("modal");let lastSvg="";
 const SPEC_FIELDS=[["width","Card width"],["holePitchX","Column pitch"],["holePitchY","Row pitch"],["holeDiameter","Pattern hole Ø"],["feedDiameter","Feed hole Ø"],["feedInset","Edge → feed hole"],["patternOffset","Feed hole → stitch 1"],["endMargin","End → first row"],["fullRows","Punched rows each end"],["loopDiameter","Loop hole Ø"],["loopOutset","Feed → loop hole"],["indentDepth","Indent depth"],["indentLength","Indent length"],["indentTaper","Indent step"],["cornerRadius","Corner radius"]];
 function buildSpec(){const g=document.getElementById("specgrid");g.innerHTML="";for(const[k,l]of SPEC_FIELDS){const w=document.createElement("label");w.className="f";w.innerHTML=`${l}<input type="number" step="0.05">`;const i=w.querySelector("input");i.value=SPEC[k];i.onchange=()=>{const v=parseFloat(i.value);if(!(v>0)&&k!=="fullRows"){i.value=SPEC[k];return}if(k==="width"&&document.getElementById("specScale")?.checked){const f=v/SPEC.width;for(const kk of["holePitchX","holePitchY","holeDiameter","feedDiameter","feedInset","patternOffset","endMargin","loopDiameter","loopOutset","indentDepth","indentLength","indentTaper","cornerRadius"])SPEC[kk]=+(SPEC[kk]*f).toFixed(3);buildSpec()}SPEC[k]=k==="fullRows"?Math.round(v):v;saveSpec();showLaser()};g.append(w)}
   for(const[k,l]of[["grid","Engrave a full grid (factory cards have guide lines only)"]]){const c=document.createElement("label");c.className="c";c.innerHTML=`<input type="checkbox">${l}`;const i=c.querySelector("input");i.checked=!!SPEC[k];i.onchange=()=>{SPEC[k]=i.checked;saveSpec();showLaser()};g.append(c)}}
@@ -554,15 +637,17 @@ document.getElementById("specReset").onclick=()=>{Object.assign(SPEC,SPEC_DEFAUL
 buildSpec();
 function cardNote(){document.getElementById("cardNote").textContent=`Card ${SPEC.width} × ${cardH().toFixed(1)} mm: ${ROWS} pattern rows plus ${SPEC.fullRows} punched rows at each end. Open the laser dialog to edit the spec.`}
 function cutSheet(){const sp=SPEC;document.getElementById("cutSheet").innerHTML=`<b>Cut sheet</b><br>Card ${sp.width} × ${cardH().toFixed(1)} mm, stepped in ${sp.indentDepth} mm each side for ${sp.indentLength} mm at both ends, corners R${sp.cornerRadius}.<br>${physRows()} rows at ${sp.holePitchY} mm: ${ROWS} pattern rows plus ${sp.fullRows} fully punched rows at each end. First row ${sp.endMargin} mm from the end.<br>Pattern holes Ø${sp.holeDiameter} at ${sp.holePitchX} mm; stitch 1 is ${(sp.feedInset+sp.patternOffset).toFixed(2)} mm from the left edge.<br>Feed holes Ø${sp.feedDiameter} on every row, ${sp.feedInset} mm in from each edge.<br>Loop holes Ø${sp.loopDiameter}, two per corner, ${sp.loopOutset} mm outside the feed holes, between rows ${sp.loopRowA+.5} and ${sp.loopRowB+.5} from each end.<br>To join: overlap the ends by ${sp.fullRows*2} rows so both pairs of loop holes line up, and snap.`}
-function showLaser(){cardNote();cutSheet();const opts={markings:document.getElementById("optMark").checked,sprockets:document.getElementById("optSprock").checked,blank:document.getElementById("optBlank").checked};lastSvg=laserSvg(opts);document.getElementById("laserView").innerHTML=lastSvg;document.getElementById("modalTitle").textContent=S.title;modal.classList.add("open")}
+const showLaser=()=>{cardNote();cutSheet();const opts={markings:document.getElementById("optMark").checked,sprockets:document.getElementById("optSprock").checked,blank:document.getElementById("optBlank").checked};lastSvg=laserSvg(opts);document.getElementById("laserView").innerHTML=lastSvg;document.getElementById("modalTitle").textContent=S.title;modal.classList.add("open");laserDlg.opened()}; // also redraws while open: opened() does nothing then
+const closeLaser=()=>{modal.classList.remove("open");laserDlg.closed()};
+const laserDlg=overlay(modal,closeLaser,()=>document.getElementById("closeModal"));
 document.getElementById("laserBtn").onclick=showLaser;
 document.getElementById("optMark").onchange=showLaser;document.getElementById("optSprock").onchange=showLaser;document.getElementById("optBlank").onchange=showLaser;
-document.getElementById("closeModal").onclick=()=>modal.classList.remove("open");
-modal.addEventListener("click",e=>{if(e.target===modal)modal.classList.remove("open")});
+document.getElementById("closeModal").onclick=closeLaser;
+modal.addEventListener("click",e=>{if(e.target===modal)closeLaser()},{signal:sig});
 document.getElementById("copyBtn").onclick=async()=>{try{await navigator.clipboard.writeText(lastSvg);toast("SVG copied")}catch{toast("Copy was refused by the browser")}};
 const slug=()=>S.title.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/(^-|-$)/g,"")||"pattern";
-function anchorDownload(name,data,type){const b=data instanceof Blob?data:new Blob([data],{type});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
-(async()=>{const dl=await (window.claude?.use?.("downloads")??null);if(!dl&&!window.DME_SERVER)return;const b=document.getElementById("dlBtn");b.style.display="";b.onclick=async()=>{const name=`${document.getElementById("optBlank").checked?"blank-test-card":slug()}-kh260-punchcard.svg`;try{if(dl)await dl.save({filename:name,data:lastSvg});else anchorDownload(name,lastSvg,"image/svg+xml");toast("Saved")}catch{toast("Download declined")}}})();
+function anchorDownload(name,data,type){const b=data instanceof Blob?data:new Blob([data],{type});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;document.body.append(a);a.click();a.remove();window.setTimeout(()=>URL.revokeObjectURL(a.href),2000)} // not tracked: the URL is released even if the editor has gone
+(async()=>{const server=window.DME_SERVER,dl=await (window.claude?.use?.("downloads")??null);if(dead||(!dl&&!server))return;const b=document.getElementById("dlBtn");b.classList.remove("hidden");b.onclick=async()=>{const name=`${document.getElementById("optBlank").checked?"blank-test-card":slug()}-kh260-punchcard.svg`;try{if(dl)await dl.save({filename:name,data:lastSvg});else anchorDownload(name,lastSvg,"image/svg+xml");toast("Saved")}catch{toast("Download declined")}}})();
 function toast(m){const t=document.getElementById("toast");t.textContent=m;t.classList.add("show");clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove("show"),1800)}
 
 /* ============ share: story-sized PNGs (1080 × 1920) ============ */
@@ -599,7 +684,9 @@ function swatchTo(ctx,x,y,w,h,r){
   ctx.save();rr(ctx,x,y,w,h,r);ctx.clip();ctx.drawImage(kc,(sw-cw)/2,(sh-ch)/2,cw,ch,x,y,w,h);ctx.restore();
 }
 function shadowed(ctx,fn,blur=60,alpha=.28){ctx.save();ctx.shadowColor=`rgba(0,20,60,${alpha})`;ctx.shadowBlur=blur;ctx.shadowOffsetY=blur*.4;fn();ctx.restore()}
-function wordmark(ctx,x,y,ink,size=44){ctx.save();ctx.fillStyle="#ffdc00";ctx.beginPath();ctx.arc(x+size*.32,y-size*.34,size*.26,0,Math.PI*2);ctx.fill();ctx.fillStyle=ink;ctx.font=`600 ${size}px Inter, Arial, sans-serif`;ctx.textBaseline="alphabetic";ctx.fillText("DME Puncher Card",x+size*.8,y);ctx.restore()}
+// The DME wayfinding mark beside the name: always a gold ring (#ffdc00) with a blue disc (#004c9b), whatever the type colour.
+// Disc radius = ring radius / phi squared (0.382).
+const wordmark=(ctx,x,y,ink,size=44)=>{ctx.save();const R=size*.34,mx=x+size*.34,my=y-size*.34;ctx.fillStyle="#ffdc00";ctx.beginPath();ctx.arc(mx,my,R,0,Math.PI*2);ctx.fill();ctx.fillStyle="#004c9b";ctx.beginPath();ctx.arc(mx,my,R*.382,0,Math.PI*2);ctx.fill();ctx.fillStyle=ink;ctx.font=`600 ${size}px Inter, Arial, sans-serif`;ctx.textBaseline="alphabetic";ctx.fillText("DME Puncher Card",x+size*.86,y);ctx.restore()};
 function statsRow(ctx,cx,y,ink){
   let holes=0;for(const v of S.composite)holes+=v;
   const cols=[["Holes",String(holes)],["Technique",TECH_NAME[S.knit.tech]||"Fair isle"],["Repeat",`24 × ${ROWS}`]];
@@ -632,23 +719,27 @@ function renderShare(v){
 }
 let shareCanvases=[],shareIdx=0;
 const shots=document.getElementById("shots"),shotDots=document.getElementById("shotDots");
-async function openShare(){
-  drawKnitNow();
+const shareModal=document.getElementById("shareModal");
+const openShare=async()=>{
+  drawKnitNow(true); // the share images crop the fabric, so it is drawn even where the preview is out of sight
   try{await Promise.all([document.fonts.load("600 64px 'Barlow Condensed'"),document.fonts.load("600 72px Inter"),document.fonts.load("500 30px Inter")])}catch{}
+  if(dead)return;
   shots.innerHTML="";shotDots.innerHTML="";shareCanvases=[];
   VARIANTS.forEach((v,i)=>{const c=renderShare(v);shareCanvases.push(c);const d=document.createElement("div");d.className="shot"+(v.clear?" clear":"");d.dataset.i=i;
     const b=document.createElement("div");b.className="badges";b.innerHTML=v.clear?"<span>Transparent</span>":"";const n=document.createElement("span");n.textContent=v.name;b.append(n);d.append(b,c);shots.append(d);
     const dot=document.createElement("button");dot.title=v.name;dot.onclick=()=>d.scrollIntoView({behavior:"smooth",inline:"center",block:"nearest"});shotDots.append(dot)});
-  document.getElementById("shareModal").classList.add("open");document.getElementById("emailBox").hidden=true;note("");
+  shareModal.classList.add("open");document.getElementById("emailBox").hidden=true;note("");shareDlg.opened();
   requestAnimationFrame(()=>{shots.children[shareIdx]?.scrollIntoView({inline:"center",block:"nearest"});markShot()});
-  canNativeShare().then(ok=>document.getElementById("tgMore").hidden=!ok);
-}
+  canNativeShare().then(ok=>{if(!dead)document.getElementById("tgMore").hidden=!ok});
+};
 function markShot(){const mid=shots.scrollLeft+shots.clientWidth/2;let best=0,bd=1e9;[...shots.children].forEach((el,i)=>{const d=Math.abs(el.offsetLeft+el.offsetWidth/2-mid);if(d<bd){bd=d;best=i}});shareIdx=best;[...shots.children].forEach((el,i)=>el.classList.toggle("on",i===best));[...shotDots.children].forEach((el,i)=>el.classList.toggle("on",i===best))}
-shots.addEventListener("scroll",()=>requestAnimationFrame(markShot));
-document.getElementById("shareModal").addEventListener("keydown",e=>{if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();const n=Math.max(0,Math.min(VARIANTS.length-1,shareIdx+(e.key==="ArrowRight"?1:-1)));shots.children[n].scrollIntoView({behavior:"smooth",inline:"center",block:"nearest"})}if(e.key==="Escape")closeShare()});
-function closeShare(){document.getElementById("shareModal").classList.remove("open")}
+shots.addEventListener("scroll",()=>requestAnimationFrame(markShot),{signal:sig});
+// arrow keys step through the images, except in the email field, where they move the caret
+shareModal.addEventListener("keydown",e=>{if((e.key==="ArrowRight"||e.key==="ArrowLeft")&&e.target.tagName!=="INPUT"){e.preventDefault();const n=Math.max(0,Math.min(VARIANTS.length-1,shareIdx+(e.key==="ArrowRight"?1:-1)));shots.children[n].scrollIntoView({behavior:"smooth",inline:"center",block:"nearest"})}},{signal:sig});
+const closeShare=()=>{shareModal.classList.remove("open");shareDlg.closed()};
+const shareDlg=overlay(shareModal,closeShare,()=>document.getElementById("shareClose"));
 document.getElementById("shareBtn").onclick=openShare;document.getElementById("shareClose").onclick=closeShare;
-document.getElementById("shareModal").addEventListener("click",e=>{if(e.target.id==="shareModal")closeShare()});
+shareModal.addEventListener("click",e=>{if(e.target===shareModal)closeShare()},{signal:sig});
 function note(t){document.getElementById("shareNote").textContent=t}
 const pngBlob=()=>new Promise(r=>shareCanvases[shareIdx].toBlob(r,"image/png"));
 const shareName=()=>`${slug()}-${VARIANTS[shareIdx].id}.png`;
@@ -669,14 +760,15 @@ const emailTo=document.getElementById("emailTo");try{emailTo.value=localStorage.
 document.getElementById("tgEmail").onclick=()=>{const b=document.getElementById("emailBox");b.hidden=!b.hidden;document.getElementById("emailNote").textContent=window.DME_SERVER?"":"Sending is switched off in this preview. In the packaged app this emails you the PNG and a link back to the pattern.";if(!b.hidden)emailTo.focus()};
 document.getElementById("emailBox").addEventListener("submit",async e=>{e.preventDefault();const to=emailTo.value.trim();try{localStorage.setItem("pcs-email",to)}catch{}
   const nb=document.getElementById("emailNote");if(!window.DME_SERVER){nb.textContent="Not sent: this preview has no mail server. It works in the packaged app.";return}
-  nb.textContent="Sending…";try{const fd=new FormData();fd.append("to",to);fd.append("title",S.title);fd.append("image",await pngBlob(),shareName());const r=await fetch("/api/share/email",{method:"POST",body:fd});const j=await r.json().catch(()=>({}));nb.textContent=r.ok?`Sent to ${to}.`:(j.error||"Couldn’t send. Check the address and try again.")}catch{nb.textContent="Couldn’t reach the server. Try again."}});
+  nb.textContent="Sending…";try{const fd=new FormData();fd.append("to",to);fd.append("title",S.title);fd.append("image",await pngBlob(),shareName());const r=await fetch("/api/share/email",{method:"POST",body:fd});const j=await r.json().catch(()=>({}));nb.textContent=r.ok?`Sent to ${to}.`:(j.error||"Couldn’t send. Check the address and try again.")}catch{nb.textContent="Couldn’t reach the server. Try again."}},{signal:sig});
 
 /* ============ ambient background: drifting ring moiré ============ */
-const bg=document.getElementById("bg"),bctx=bg.getContext("2d");let t0=performance.now();
-function sizeBg(){bg.width=innerWidth*devicePixelRatio;bg.height=innerHeight*devicePixelRatio}
-addEventListener("resize",sizeBg);sizeBg();
+__m("pre-bg");const bg=document.getElementById("bg"),bctx=bg.getContext("2d");__m("bg");let t0=performance.now();
+let bgOn=false;
+const sizeBg=()=>{if(!bgOn)return;bg.width=innerWidth*devicePixelRatio;bg.height=innerHeight*devicePixelRatio;if(reduce)tickBg(performance.now())}; // resizing clears a canvas; with reduced motion nothing else would redraw it
+window.addEventListener("resize",sizeBg,{signal:sig});
 const reduce=matchMedia("(prefers-reduced-motion: reduce)").matches;
-function tickBg(now){
+const tickBg=now=>{
   const t=(now-t0)/1000,dpr=devicePixelRatio,w=bg.width,h=bg.height;bctx.clearRect(0,0,w,h);
   const grd=bctx.createLinearGradient(0,0,w,h);grd.addColorStop(0,"#fffdf6");grd.addColorStop(.55,"#fdf8ea");grd.addColorStop(1,"#eef6fc");bctx.fillStyle=grd;bctx.fillRect(0,0,w,h);
   // two soft pools of colour drifting slowly, then faint rings
@@ -687,8 +779,9 @@ function tickBg(now){
   const cx=w*.62+Math.sin(t*.11)*40*dpr,cy=h*.55+Math.cos(t*.09)*30*dpr;bctx.lineWidth=1*dpr;
   for(const[dx,dy,col]of[[0,0,"rgba(0,76,155,.05)"],[34*dpr,-14*dpr,"rgba(255,163,0,.05)"]]){bctx.strokeStyle=col;for(let r=20*dpr;r<Math.max(w,h);r+=26*dpr){bctx.beginPath();bctx.arc(cx+dx,cy+dy,r,0,Math.PI*2);bctx.stroke()}}
   if(!reduce)requestAnimationFrame(tickBg);
-}
-requestAnimationFrame(tickBg);
+};
+/* The page's own cream ground shows until this starts, so the animation waits for an idle moment after the card is up. */
+const startBg=()=>{if(bgOn)return;bgOn=true;t0=performance.now();bg.width=innerWidth*devicePixelRatio;bg.height=innerHeight*devicePixelRatio;requestAnimationFrame(tickBg)};
 
 /* ============ card rows and factory presets ============ */
 /* Hole patterns read from the 15 Brother KH260 factory cards (No 1 – No 15) in the scanned PDF.
@@ -697,23 +790,30 @@ const PRESETS=[{"name":"No 1","rows":48,"hex":"aaaaaa555555aaaaaa555555aaaaaa555
 function applyRows(n){ROWS=n;SPEC.rows=n;rc.height=ROWS*RS;buildCard();document.getElementById("cardRows").value=n;document.getElementById("stRows").textContent=`24 × ${n}`;cardNote()}
 function setRows(n,keep=true){n=Math.round(n);if(!(n>=MIN_ROWS&&n<=MAX_ROWS)){document.getElementById("cardRows").value=ROWS;toast(`Cards need ${MIN_ROWS}–${MAX_ROWS} rows`);return}
   if(n===ROWS)return;pushHistory();const old=S.raster,oldRows=ROWS;applyRows(n);S.raster=newGrid();if(keep)S.raster.set(old.subarray(0,Math.min(oldRows,n)*COLS));S.marq=null;compose();toast(`Card is now ${n} rows`)}
-document.getElementById("cardRows").addEventListener("change",e=>setRows(+e.target.value));
+document.getElementById("cardRows").addEventListener("change",e=>setRows(+e.target.value),{signal:sig});
 function decodePreset(p){const g=new Uint8Array(COLS*p.rows);for(let r=0;r<p.rows;r++){const v=parseInt(p.hex.substr(r*6,6),16);for(let c=0;c<COLS;c++)g[r*COLS+c]=(v>>c)&1}return g}
 function loadPreset(i){const p=PRESETS[i];pushHistory();applyRows(p.rows);S.raster=decodePreset(p);S.layers=[];S.sel=null;S.marq=null;S.title=`KH260 card ${p.name}`;document.getElementById("title").value=S.title;compose();fitZoom();
   document.querySelectorAll(".preset").forEach((b,j)=>b.classList.toggle("on",j===i));toast(`Loaded ${p.name}. Undo to go back.`)}
-(function buildPresets(){const box=document.getElementById("presets");PRESETS.forEach((p,i)=>{const b=document.createElement("button");b.className="preset";b.title=`Load factory card ${p.name} (${p.rows} rows)`;
-  const c=document.createElement("canvas");const k=3;c.width=COLS*k;c.height=p.rows*k;const x=c.getContext("2d");x.fillStyle="#004c9b";const g=decodePreset(p);
-  for(let r=0;r<p.rows;r++)for(let cc=0;cc<COLS;cc++)if(g[r*COLS+cc])x.fillRect(cc*k,(p.rows-1-r)*k,k-.6,k-.6);
-  const t=document.createElement("span");t.textContent=p.name;const sm=document.createElement("small");sm.textContent=`${p.rows} rows`;b.append(c,t,sm);b.onclick=()=>loadPreset(i);box.append(b)})})();
+/* The buttons go in at once, each with a canvas already at its final size, so nothing moves later. The thumbnails
+   themselves (several thousand small rectangles) are painted in an idle moment after the card is up. */
+__m("pre-presets");const PRESET_PX=3,presetThumbs=[];
+PRESETS.forEach((p,i)=>{const b=document.createElement("button");b.className="preset";b.title=`Load factory card ${p.name} (${p.rows} rows)`;
+  const c=document.createElement("canvas");c.width=COLS*PRESET_PX;c.height=p.rows*PRESET_PX;presetThumbs.push(c);
+  const t=document.createElement("span");t.textContent=p.name;const sm=document.createElement("small");sm.textContent=`${p.rows} rows`;b.append(c,t,sm);b.onclick=()=>loadPreset(i);document.getElementById("presets").append(b)});
+const drawPresetThumbs=()=>PRESETS.forEach((p,i)=>{const k=PRESET_PX,x=presetThumbs[i].getContext("2d");x.fillStyle="#004c9b";const g=decodePreset(p);
+  for(let r=0;r<p.rows;r++)for(let cc=0;cc<COLS;cc++)if(g[r*COLS+cc])x.fillRect(cc*k,(p.rows-1-r)*k,k-.6,k-.6)});
 
 /* ============ library (packaged app: Sanity via /api/patterns) ============ */
-if(window.DME_SERVER){const lb=document.getElementById("libBtn");lb.hidden=false;lb.onclick=async()=>{lb.disabled=true;try{const r=await fetch("/api/patterns",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:window.DME_DOC_ID||undefined,title:S.title,rows:ROWS,raster:Array.from(S.raster).join(""),layers:S.layers,tiling:S.tiling,knit:S.knit,spec:SPEC})});const j=await r.json().catch(()=>({}));if(r.ok){window.DME_DOC_ID=j.id;toast("Saved to library")}else toast(j.error||"Couldn’t save")}catch{toast("Couldn’t reach the server")}lb.disabled=false}}
+/* docId is the library document this editor saves to: the pattern it was opened from, or the one its first save created.
+   It belongs to this mount, so a later visit to the editor can never save over it. window.DME_DOC_ID mirrors it for checks. */
+__m("presets");let docId=null;
+if(window.DME_SERVER){const lb=document.getElementById("libBtn");lb.hidden=false;lb.onclick=async()=>{lb.disabled=true;try{const r=await fetch("/api/patterns",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:docId||undefined,title:S.title,rows:ROWS,raster:Array.from(S.raster).join(""),layers:S.layers,tiling:S.tiling,knit:S.knit,spec:SPEC})});const j=await r.json().catch(()=>({}));if(dead)return;if(r.ok){docId=j.id;window.DME_DOC_ID=j.id;toast("Saved to library")}else toast(j.error||"Couldn’t save")}catch{if(dead)return;toast("Couldn’t reach the server")}lb.disabled=false}}
 
 /* ============ persistence (this browser only) ============ */
 const LS="pcs-v1";
 function saveLocal(){try{localStorage.setItem(LS,JSON.stringify({rows:ROWS,knit:S.knit,tiling:S.tiling,fill:S.fill,stroke:S.stroke,sw:S.sw,zoom:S.zoom,fz:S.fz,title:S.title,raster:Array.from(S.raster),layers:S.layers,focus:document.getElementById("app").classList.contains("focus")}))}catch{}}
 function loadLocal(){try{const j=JSON.parse(localStorage.getItem(LS)||"null");return j&&typeof j==="object"?j:null}catch{return null}}
-let saveT=null;const saveSoon=()=>{clearTimeout(saveT);saveT=setTimeout(saveLocal,400)};
+let saveT=null;const saveSoon=()=>{clearTimeout(saveT);saveT=setTimeout(()=>{saveT=null;saveLocal()},400)};
 function applyPrefs(j){
   if(j.knit){Object.assign(S.knit,j.knit);document.getElementById("needles").value=S.knit.needles;document.getElementById("krows").value=S.knit.rows;document.getElementById("mainc").value=S.knit.main;document.getElementById("contc").value=S.knit.contrast;document.getElementById("repeats").checked=!!S.knit.repeats;document.querySelectorAll("#tech [data-t]").forEach(x=>x.classList.toggle("on",x.dataset.t===(S.knit.tech||"fairisle")))}
   if(j.tiling){S.tiling=j.tiling;document.querySelectorAll("[data-side]").forEach(b=>b.classList.toggle("on",!!S.tiling[b.dataset.side]))}
@@ -739,8 +839,8 @@ function a11yRender(){
   if(kn)kn.setAttribute("aria-label",`Knit preview, ${tech}: ${S.knit.needles} needles by ${S.knit.rows} rows from a card with ${n} of ${COLS*ROWS} holes punched.`);
   const k=a11yCursor();let kb=true;try{kb=card.matches(":focus-visible")}catch{}if(k.on&&kb)gUI.append(el("rect",{x:k.c,y:k.d,width:1,height:1,class:"kcursor"}));
 }
-card.addEventListener("focus",()=>{a11yCursor().on=true;render();let kb=true;try{kb=card.matches(":focus-visible")}catch{}if(kb)a11ySay(a11yCell())});
-card.addEventListener("blur",()=>{a11yCursor().on=false;render()});
+card.addEventListener("focus",()=>{a11yCursor().on=true;render();let kb=true;try{kb=card.matches(":focus-visible")}catch{}if(kb)a11ySay(a11yCell())},{signal:sig});
+card.addEventListener("blur",()=>{a11yCursor().on=false;render()},{signal:sig});
 card.addEventListener("keydown",e=>{
   if(e.metaKey||e.ctrlKey||e.altKey)return;
   const k=a11yCursor();
@@ -750,16 +850,83 @@ card.addEventListener("keydown",e=>{
   if(e.key==="Home"||e.key==="End"){k.c=e.key==="Home"?0:COLS-1;e.preventDefault();e.stopPropagation();render();a11ySay(a11yCell());return}
   if((e.key===" "||e.key==="Enter")&&S.tool!=="pen"){e.preventDefault();e.stopPropagation();
     const i=logRow(k.d)*COLS+k.c;pushHistory();paint(k.c,k.d,S.raster[i]?0:1);compose();a11ySay(a11yCell());return}
-});
+},{signal:sig});
+
+/* ============ phone and touch: panels as a bottom sheet, pen finish bar, pinch zoom ============ */
+/* Below 900px the side panels are a bottom sheet: the same #side element, restyled by its Tailwind classes in Editor.tsx.
+   One group of panels shows at a time (data-sheet on the sheet), and the header's panels button opens it. Focus moves into
+   the sheet and Tab stays inside it; Escape, the close button or the backdrop close it and hand focus back. */
+const side=document.getElementById("side"),scrim=document.getElementById("scrim"),focusBtn=document.getElementById("focusBtn");
+const sheetIsOpen=()=>side.classList.contains("open");
+const showPanels=g=>{side.dataset.sheet=g;side.scrollTop=0;
+  document.querySelectorAll("[data-sheet-tab]").forEach(b=>{const on=b.dataset.sheetTab===g;b.classList.toggle("on",on);b.setAttribute("aria-pressed",on)});
+  if(g==="fabric")requestAnimationFrame(()=>{drawKnitNow();fitFz()})}; // the preview has no size while its panel is hidden
+const openSheet=(g=side.dataset.sheet||"fabric")=>{if(!PHONE.matches)return;
+  showPanels(g);side.classList.add("open");scrim.classList.add("on");side.setAttribute("role","dialog");side.setAttribute("aria-modal","true");focusBtn.setAttribute("aria-expanded","true");
+  sheet.opened()};
+const closeSheet=(restoreFocus=true)=>{if(!sheetIsOpen())return;side.classList.remove("open");scrim.classList.remove("on");side.removeAttribute("role");side.removeAttribute("aria-modal");
+  if(PHONE.matches)focusBtn.setAttribute("aria-expanded","false");sheet.closed(restoreFocus)};
+const sheet=overlay(side,()=>closeSheet(),()=>side.querySelector("[data-sheet-tab].on")||document.getElementById("sheetClose"));
+document.querySelectorAll("[data-sheet-tab]").forEach(b=>b.onclick=()=>showPanels(b.dataset.sheetTab));
+document.getElementById("sheetClose").onclick=()=>closeSheet();scrim.onclick=()=>closeSheet();
+// Focus, Tab and Escape for the sheet are handled by the shared overlay code (see "overlays" above).
+// The laser dialog should not open behind (or trap focus under) the sheet. Its button is inside the sheet, which is about
+// to go, so closing the dialog hands focus to whatever opened the sheet.
+document.getElementById("laserBtn").addEventListener("click",()=>{if(!sheetIsOpen())return;laserDlg.opener=sheet.opener;closeSheet(false);document.getElementById("closeModal").focus({preventScroll:true})},{signal:sig});
+/* Crossing the phone breakpoint: the panels button changes job, and neither layout keeps the other's state. */
+const syncBreakpoint=()=>{const ph=PHONE.matches;if(ph)document.getElementById("app").classList.remove("focus");else closeSheet(false);
+  focusBtn.title=ph?"Panels":"Hide panels (F)";if(ph)focusBtn.setAttribute("aria-expanded",String(sheetIsOpen()));else focusBtn.removeAttribute("aria-expanded")};
+const refit=()=>{syncBreakpoint();fitZoom();requestAnimationFrame(()=>{if(knitStale)drawKnitNow();else applyFz(true)})};
+TABLET.addEventListener("change",refit,{signal:sig});PHONE.addEventListener("change",refit,{signal:sig});LOW.addEventListener("change",refit,{signal:sig});
+// turning the phone refits the card; the on-screen keyboard (height only) does not
+let lastWidth=innerWidth,refitTimer=null;
+window.addEventListener("resize",()=>{if(!PHONE.matches||innerWidth===lastWidth)return;lastWidth=innerWidth;clearTimeout(refitTimer);refitTimer=setTimeout(fitZoom,180)},{signal:sig});
+
+/* Pen: touch has no double-click or Enter, so finishing a path gets a bar. It shows on phones and whenever the points were
+   placed by touch or stylus; with a mouse on a desktop nothing changes. */
+const penbar=document.getElementById("penbar");let touchInput=false;
+card.addEventListener("pointerdown",e=>{touchInput=e.pointerType!=="mouse"},{capture:true,signal:sig});
+penbar.querySelectorAll("[data-pen]").forEach(b=>b.onclick=()=>{const k=b.dataset.pen;if(k==="cancel"){S.pen=[];render()}else penFinish(k==="close")});
+const syncPenbar=()=>penbar.classList.toggle("on",S.tool==="pen"&&S.pen.length>=2&&(touchInput||PHONE.matches));
+
+/* Two fingers anywhere on the stage pinch to zoom and drag to pan. Whatever the first finger had started (a painted hole,
+   a pen point, a moved shape, a placed word) is put back. */
+const touches=new Map();let pinch=null,beforeTouch=null;
+const pinchMid=()=>{const[a,b]=[...touches.values()];return{x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.hypot(a.x-b.x,a.y-b.y)}};
+stage.addEventListener("pointerdown",e=>{
+  if(e.pointerType!=="touch"||e.target.closest(".hint,.zoom,.ctxbar"))return;
+  if(e.isPrimary){touches.clear();pinch=null} // a first finger means no others are down, whatever an earlier gesture left behind
+  touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  // this runs before the card's own handler, so it records the state the first finger is about to change
+  if(touches.size===1){beforeTouch={top:S.history[S.history.length-1],pen:S.pen.length,sel:S.sel,marq:S.marq&&{...S.marq},tool:S.tool};return}
+  e.stopPropagation();e.preventDefault();
+  if(touches.size>2||pinch)return;
+  drag=null;if(pan){card.style.cursor=pan.cur;pan=null;stage.classList.remove("panning")}
+  if(beforeTouch){const b=beforeTouch;beforeTouch=null;
+    if(S.history[S.history.length-1]!==b.top){const h=S.history.pop();S.raster=h.raster;S.layers=h.layers}
+    S.sel=b.sel;S.marq=b.marq;if(S.tool!==b.tool)setTool(b.tool);S.pen.length=Math.min(S.pen.length,b.pen);compose()}
+  const m=pinchMid();pinch={d:m.d,z:S.zoom,x:m.x,y:m.y}},{capture:true,signal:sig});
+stage.addEventListener("pointermove",e=>{const t=touches.get(e.pointerId);if(!t)return;t.x=e.clientX;t.y=e.clientY;if(!pinch)return;
+  e.stopPropagation();if(touches.size<2)return;
+  // keep the point of the card that was under the fingers under them: that is the zoom and the pan in one step
+  const m=pinchMid(),r0=card.getBoundingClientRect(),fx=(pinch.x-r0.left)/r0.width,fy=(pinch.y-r0.top)/r0.height;
+  if(pinch.d>0)setZoom(pinch.z*m.d/pinch.d);
+  const r1=card.getBoundingClientRect();stage.scrollLeft+=r1.left+fx*r1.width-m.x;stage.scrollTop+=r1.top+fy*r1.height-m.y;pinch.x=m.x;pinch.y=m.y},{capture:true,signal:sig});
+const liftTouch=e=>{if(!touches.delete(e.pointerId))return;if(!pinch)return;e.stopPropagation();if(!touches.size){pinch=null;saveSoon()}};
+stage.addEventListener("pointerup",liftTouch,{capture:true,signal:sig});stage.addEventListener("pointercancel",liftTouch,{capture:true,signal:sig});
+
+/* Text layers are rasterised with web fonts. If a font arrives after the first draw the holes would differ from one load
+   to the next, so the card is composed again once it is in. */
+document.fonts?.addEventListener?.("loadingdone",e=>{if(e.fontfaces&&e.fontfaces.length&&S.layers.some(l=>l.kind==="text"))compose()},{signal:sig});
 
 /* ============ boot ============ */
-function start(saved){
+const start=saved=>{__m("body-done");
   S.booting=true; // the knit preview is the costliest draw: paint the card first, then the fabric in a later task
   const local=loadLocal();
   const wantRows=(saved&&saved.rows)||(window.DME_INITIAL&&window.DME_INITIAL.rows)||(local&&local.rows)||ROWS;if(wantRows>=MIN_ROWS&&wantRows<=MAX_ROWS){ROWS=wantRows;SPEC.rows=wantRows;rc.height=ROWS*RS}
-  buildCard();document.getElementById("cardRows").value=ROWS;document.getElementById("stRows").textContent=`24 × ${ROWS}`;
+  __m("pre-build");buildCard();__m("buildCard");document.getElementById("cardRows").value=ROWS;document.getElementById("stRows").textContent=`24 × ${ROWS}`;
   if(local)applyPrefs(local);
-  if(window.DME_INITIAL){const d=window.DME_INITIAL;saved={raster:String(d.raster||"").split("").map(Number),layers:d.layers||[],tiling:d.tiling,title:d.title};if(d.knit)applyPrefs({knit:d.knit});window.DME_DOC_ID=d.id}
+  if(window.DME_INITIAL){const d=window.DME_INITIAL;saved={raster:String(d.raster||"").split("").map(Number),layers:d.layers||[],tiling:d.tiling,title:d.title};if(d.knit)applyPrefs({knit:d.knit});docId=d.id||null;window.DME_DOC_ID=d.id}
   if(!(saved&&saved.raster)&&local&&local.raster&&local.raster.length===COLS*ROWS)saved=local;
   if(saved&&saved.raster&&saved.raster.length===COLS*ROWS){S.raster=Uint8Array.from(saved.raster);S.layers=saved.layers||[];S.tiling=saved.tiling||S.tiling;S.title=saved.title||S.title;document.getElementById("title").value=S.title;document.querySelectorAll("[data-side]").forEach(b=>b.classList.toggle("on",S.tiling[b.dataset.side]))}
   else{
@@ -772,10 +939,52 @@ function start(saved){
     for(let c=1;c<COLS;c+=2)S.raster[2*COLS+c]=1;
     for(let c=0;c<COLS;c+=2)S.raster[4*COLS+c]=1;
   }
-  cardNote();setTool("pencil");compose();if(!(local&&local.fz))fitFz();if(local&&local.zoom)setZoom(local.zoom),centreCard();else fitZoom();
-  S.booting=false;setTimeout(drawKnitNow,0);
+  cardNote();__m("pre-setTool");setTool("pencil");__m("setTool");compose();__m("compose");if(!(local&&local.fz))fitFz();__m("fitFz");syncBreakpoint();__m("syncBp");
+  // a phone always opens with the whole card in view; a desktop restores the saved zoom
+  if(local&&local.zoom&&!PHONE.matches)setZoom(local.zoom),centreCard();else fitZoom();
+  __m("zoom");document.fonts?.ready.then(()=>{if(!dead&&PHONE.matches)fitZoom()});
+  /* The card is up. Everything else waits its turn, one idle moment each so no single task holds the page: the fabric
+     (S.booting keeps render() from drawing it before then), the factory card thumbnails, then the background. */
+  requestAnimationFrame(()=>whenIdle(()=>{S.booting=false;drawKnitNow();
+    whenIdle(()=>{drawPresetThumbs();whenIdle(startBg)})}));
   window.claude?.hot?.snapshot?.(()=>({rows:ROWS,raster:Array.from(S.raster),layers:S.layers,tiling:S.tiling,title:S.title}));
-}
+};
 window.claude?.hot?.ready?window.claude.hot.ready(start):start(window.claude?.hot?.data??{});
 
-}
+/* ============ teardown ============ */
+/* Puts the shell back the way React rendered it: nothing the engine built, no state classes, default field values. A second
+   mount on the same elements (React strict mode in development, or the same page shown with a new pattern) then starts
+   exactly as a first one does. */
+const resetDom=()=>{
+  const q=id=>shell.querySelector("#"+id); // scoped: by now React may have taken this shell out of the document
+  for(const id of["rail","swatches","presets","layerList","props","specgrid","shots","shotDots","laserView","card","cutSheet","cardNote","techNote","a11yLive","toast","shareNote","emailNote"])q(id)?.replaceChildren();
+  shell.querySelectorAll("*").forEach(n=>{n.onclick=null;n.onchange=null;n.oninput=null});
+  shell.querySelectorAll("input").forEach(i=>{if(i.type==="checkbox")i.checked=i.defaultChecked;else if(i.type!=="file")i.value=i.defaultValue});
+  appRoot.classList.remove("focus");side.classList.remove("open");side.removeAttribute("role");side.removeAttribute("aria-modal");side.dataset.sheet="fabric";scrim.classList.remove("on");
+  modal.classList.remove("open");shareModal.classList.remove("open");q("marqbar").classList.remove("on");penbar.classList.remove("on");stage.classList.remove("hand","panning");
+  q("toast").classList.remove("show");q("hint").classList.remove("off");q("fabric").classList.remove("knit");delete q("props").dataset.sel;
+  focusBtn.title="Hide panels (F)";focusBtn.removeAttribute("aria-expanded");
+  q("libBtn").hidden=true;q("libBtn").disabled=false;q("dlBtn").classList.add("hidden");q("tgMore").hidden=true;q("emailBox").hidden=true;
+  shell.querySelectorAll("#tech [data-t]").forEach(b=>b.classList.toggle("on",b.dataset.t==="fairisle"));
+  q("fillChip").classList.add("on");q("strokeChip").classList.remove("on");shell.querySelectorAll("[data-side]").forEach(b=>b.classList.add("on"));
+  q("layoutDesign").classList.add("on");q("layoutFactory").classList.remove("on");
+  shell.querySelectorAll("[data-sheet-tab]").forEach(b=>{b.classList.remove("on");b.setAttribute("aria-pressed","false")});
+  for(const a of["viewBox","width","height","style"])card.removeAttribute(a);card.setAttribute("aria-label","Punch card editor");
+  kc.removeAttribute("style");kc.width=300;kc.height=150;kc.setAttribute("aria-label","Knit preview");
+  bg.width=300;bg.height=150;
+  q("stHoles").textContent="0";q("stRows").textContent="24 × 60";q("stLayers").textContent="0";q("modalTitle").textContent="Card";
+};
+const teardown=()=>{
+  if(dead)return;dead=true;
+  if(saveT!==null){clearTimeout(saveT);saveLocal()} // keep the last edit
+  ac.abort();
+  for(const id of timers)window.clearTimeout(id);for(const id of frames)window.cancelAnimationFrame(id);for(const id of idles)window.cancelIdleCallback?.(id);
+  timers.clear();frames.clear();idles.clear();overlays.length=0;
+  try{resetDom()}catch{} // the shell may already have been removed from the page
+  delete window.DME_INITIAL;delete window.DME_DOC_ID;delete window.DME_SERVER;
+  if(live&&live.teardown===teardown)live=null;
+};
+live={root:appRoot,teardown};
+return teardown;
+
+};
