@@ -1,0 +1,91 @@
+# Changes Since the Claude Design Export
+
+What has changed in this project since it was exported from the Claude Design live preview (the original export is kept locally in `reference/design/`). Use this list to bring the live preview up to date, so the next export does not undo these fixes. Sections 1 to 3 belong in the preview; section 4 is specific to the Next.js packaging; section 5 describes the phone and tablet layout, which replaces the preview's own.
+
+## 1. Editor engine (`src/editor/engine.js`)
+
+1. **Keyboard punching on the card.** The card is focusable. Arrow keys move a cell cursor (Shift moves four), Home and End jump to the first and last stitch, Page Up and Page Down move ten rows, and Space or Enter punches or clears the hole. The cursor outline shows only for keyboard focus, not mouse clicks.
+2. **Screen-reader descriptions.** A polite live region announces each move ("Stitch 5, row 12: punched"). The card's label states the title, size and holes punched; the knit preview's label states the technique, needles, rows and holes.
+3. **Tab is no longer captured.** Tab moves focus normally; "hide panels" moved to the **F** key. Space starts panning only when focus is not on a button, link, input, summary or tab.
+4. **Text field keeps focus while typing.** The layer properties panel is not rebuilt while one of its fields has focus (typing in a text layer used to drop focus on every key).
+5. **Swap main and contrast colours** (a ⇄ button between the two colour inputs).
+6. **Thread lace preview.** Thread-only cells now render as see-through: a dark backdrop, a thin open V-stitch in the contrast colour (the fine thread), and the main yarn floating faintly behind. The technique note explains main as the thick yarn and contrast as the fine thread, and asks for the polarity to be checked against the KH260 manual.
+7. **Laser export, text as strokes.** Row numbers and the vertical label are exported as single-line vector strokes (a built-in stroke font: digits, A to Z, common punctuation; uppercase only) instead of SVG `<text>`, which LightBurn does not import reliably.
+8. **Laser export, colour layers.** Filled marks (start arrows, the block under stitch 1) moved to a blue `#0000ff` group, LightBurn layer 01 for Fill mode. Cuts stay red (layer 02); lines, row numbers and the label stay black (layer 00, Line mode).
+9. **Faster first paint.** The knit preview draws in a task after the card appears, rather than during start-up.
+
+## 2. Markup (`src/editor/markup.ts`)
+
+1. **Sidebar order:** Fabric, Shape, Card, Layers, Output (Shape moved up from below Card).
+2. **Card:** `role="application"`, `aria-roledescription="punch card"`, `tabindex="0"`, `aria-describedby` pointing to new keyboard help text; a visually hidden live region (`#a11yLive`).
+3. **Canvases:** the background canvas is `aria-hidden`; the knit canvas has `role="img"` and a label.
+4. **Swap button** (`#swapc`) between Main and Contrast.
+5. **Focus button tooltip:** "Hide panels (F)".
+6. **Output note:** explains the LightBurn layers (02 red cut, 00 black lines and text, 01 blue fill) and corrects the hole size to 3.4 mm.
+
+## 3. Styles (`src/editor/editor.css`)
+
+1. `.sr-only` utility, card focus ring, keyboard cursor style (`.kcursor`).
+2. Reduced motion: animations off under `prefers-reduced-motion`.
+3. Tap targets: tool buttons no longer shrink (`flex: 0 0 auto`); layer visibility checkboxes are 24 px.
+4. Preset labels are 12 px (were under Sa11y's 10 px small-text limit).
+5. Swap button style.
+
+## 4. Next.js packaging only (not needed in the preview)
+
+- Fonts self-hosted through `@fontsource` (Inter, Barlow Condensed, Latin subset) instead of Google Fonts links.
+- Favicon (`src/app/icon.svg`).
+- pnpm as the package manager (`package-lock.json` removed); README install commands updated.
+- `.gitignore` extended; `reference/` kept out of the repository.
+
+## 5. Phone and tablet layout
+
+The editor now reflows for tablets and phones. It follows the behaviour of the preview's phone layout but is built differently: the existing elements are restyled at each breakpoint instead of adding phone-only copies.
+
+**Breakpoints** (Tailwind screens in `tailwind.config.ts`)
+
+| Width | Layout |
+| --- | --- |
+| Over 1100 px | Desktop, unchanged. |
+| 901 to 1100 px | The same three columns with a 360 px panel column; the header drops the machine label and the stat captions; the zoom bar sits beside the tool rail. |
+| 900 px and under | Card full screen; tool rail along the bottom; panels as a bottom sheet; laser and share dialogs full screen. |
+| 900 px and under, and 520 px tall or less | Phone on its side: tools down the left edge, stats and tips hidden, zoom bar bottom right. |
+
+**What is reused**
+
+1. The side panel column is the bottom sheet. One group shows at a time: Fabric, Shape and layers, Card, Output.
+2. The tool rail is the bottom bar, with every tool in it (two rows of seven on a phone, one row on a tablet in portrait).
+3. The header's "hide panels" button opens the sheet on a phone. The F key does the same there.
+4. The knit preview is the one in the Fabric panel. There is no thumbnail on the stage.
+
+**New elements** (three, each shared and minimal)
+
+1. A backdrop behind the sheet (`#scrim`).
+2. A sheet header (`#sheetHead`): a handle, four buttons to switch panel group and a close button.
+3. A pen bar (`#penbar`): Close shape, Leave open, Cancel. Touch has no double-click or Enter. It appears on phones, and on any screen when the pen's points are placed by touch or stylus.
+
+**Structure**
+
+1. The shell moved from an HTML string (`src/editor/markup.ts`, now removed) to JSX in `src/components/Editor.tsx`, with the same ids, class names and element order.
+2. Layout and all responsive behaviour are Tailwind classes. The matching layout rules were removed from `editor.css`, which keeps the component looks. `editor.css` sits in a cascade layer so a Tailwind class on an element always takes precedence.
+3. Inline styles in the shell became classes.
+
+**Engine** (`src/editor/engine.js`)
+
+1. Fit and centre measure the space left by the header, tips, zoom bar and tool rail, so none of them covers the card. Minimum zoom is 5% so a long card fits a phone on its side.
+2. Two fingers pinch to zoom and pan; what the first finger started is undone.
+3. Sheet focus handling: focus moves into the sheet, Tab stays inside it, Escape closes it and returns focus to the button that opened it.
+4. A cancelled touch ends the current stroke.
+
+**Fixes found along the way** (these also belong in the preview)
+
+1. **Hole count changed between loads** (169 or 176 on the starting pattern). Text layers were rasterised before the web font had loaded. The card is now composed again when fonts finish loading, so the count is always 176.
+2. **Share dialog Close button did not respond.** A style meant for the pencil's hover marker (`.ghost`) also matched the button and switched off its pointer events. The style is now scoped to the card.
+3. **Reduced motion left the card off centre at start.** The reduced-motion rule gave every property a 0.01 ms transition, which delayed the card's resize by a frame. The transition duration is now zero.
+4. Escape closes the laser dialog.
+
+**Accessibility on phones:** tap targets are at least 44 px, text inputs are 16 px so iOS does not zoom on focus, safe-area insets are respected, and reduced motion still applies.
+
+**Not yet checked on a real device:** iOS Safari's toolbar and safe areas, and real multi-touch. Testing so far is headless Chrome with touch emulation at 390 × 844, 360 × 740, 844 × 390, 820 × 1100, 1000 × 760 and 1440 × 900.
+
+Results after the changes in sections 1 to 4 (not re-run since section 5): Lighthouse desktop 100 in every category; mobile 100 for accessibility, best practices and SEO (performance 71 to 80 on a throttled phone); Sa11y 0 errors and 0 warnings.

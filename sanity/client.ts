@@ -1,5 +1,7 @@
 import { createClient } from "next-sanity";
 
+/** False until a real project id is set: pages skip Sanity altogether rather than wait on a request that cannot succeed. */
+export const sanityConfigured = Boolean(process.env.NEXT_PUBLIC_SANITY_PROJECT_ID) && process.env.NEXT_PUBLIC_SANITY_PROJECT_ID !== "your-project-id";
 export const projectId = process.env.NEXT_PUBLIC_SANITY_PROJECT_ID || "placeholder";
 export const dataset = process.env.NEXT_PUBLIC_SANITY_DATASET || "production";
 export const apiVersion = process.env.NEXT_PUBLIC_SANITY_API_VERSION || "2025-01-01";

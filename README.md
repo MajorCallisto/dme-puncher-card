@@ -34,6 +34,21 @@ The editor draws the real card from the same spec as the laser file: true 4.5 ×
 
 **Design / Factory** (bottom of the card area, or press L): Design puts row 1 at the bottom of the pattern for editing. Factory shows the holes exactly where the cut file puts them: as on Brother cards, row 1 sits seven rows above the bottom punched rows and the last seven pattern rows wrap round below it. Pencil and eraser work in both; shapes and the marquee need Design. The line tool's shortcut is now I.
 
+## Phone and tablet
+
+The same page reflows by breakpoint. There is no separate mobile build and no second set of controls.
+
+| Width | Layout |
+| --- | --- |
+| Over 1100 px | Desktop: tool rail on the left, card in the middle, panels on the right. |
+| 901 to 1100 px | The same three columns with a slimmer panel column and a pared-down header. |
+| 900 px and under | The card takes the whole screen. The tool rail runs along the bottom, and the panels open as a bottom sheet from the panels button in the header (Fabric, Shape and layers, Card, Output). The laser and share dialogs go full screen. |
+| 900 px and under, and 520 px tall or less | A phone on its side: the tools sit down the left edge, the stats are hidden and the zoom bar sits bottom right. |
+
+Touch: one finger draws with the active tool; two fingers pinch to zoom and drag to pan, and whatever the first finger had started is undone. The pen tool shows a Close shape / Leave open / Cancel bar when its points are placed by touch. Escape, the close button or a tap outside closes the sheet.
+
+The breakpoints are Tailwind screens (`tablet`, `phone`, `phone-landscape`, and `desk` for desktop-only states) defined in `tailwind.config.ts`, and the layout classes are in `src/components/Editor.tsx`.
+
 ## Sharing
 
 The share sheet (header › Share) renders six 1080 × 1920 PNGs: Sticker, Sticker with dark type, Card and Swatch (all transparent), plus Dusk and Daylight (with backgrounds). Each one shows the app name, a crop of the live fabric, a miniature of the punch card with its holes actually cut out, and the pattern's stats.
@@ -79,15 +94,17 @@ A card is the pattern rows plus two fully punched rows at each end. To join it i
 | Path | What it is |
 | --- | --- |
 | `src/editor/engine.js` | The editor: card model, rasterizer, tools, marquee, knit renderer, laser SVG, share images. Plain DOM + Canvas, no framework. |
-| `src/editor/markup.ts` | The editor's HTML shell. |
-| `src/editor/editor.css` | Editor styles, built on the Brand system tokens in `:root`. |
-| `src/components/Editor.tsx` | Mounts the engine and sets `window.DME_SERVER` so server features switch on. |
+| `src/components/Editor.tsx` | The editor's shell as JSX, with its layout and breakpoints as Tailwind classes. Mounts the engine and sets `window.DME_SERVER` so server features switch on. |
+| `src/editor/editor.css` | Component styles (buttons, chips, the card, dialogs), built on the Brand system tokens in `:root`. Held in a cascade layer so Tailwind classes always win. |
+| `tailwind.config.ts` | Brand tokens and the editor's breakpoints. |
 | `src/app/api/share/email/route.ts` | Email it to me (Resend). |
 | `src/app/api/patterns/route.ts` | Save to library (Sanity). |
 | `src/app/patterns/` | Library list, and `/patterns/[id]` to reopen a saved pattern in the editor. |
 | `sanity/` | Sanity client, `pattern` and `cardSpec` schemas; studio at `/studio`. |
 
-`engine.js` and `markup.ts` were generated from the live preview, so the two stay identical. Over time, the natural refactor is to move pieces of the engine (knit renderer, laser export, share renderer) into typed modules and the shell into React components; each is already a self-contained function.
+`engine.js` was generated from the live preview and still finds its elements by id and class name, so keep those when editing the shell. Over time, the natural refactor is to move pieces of the engine (knit renderer, laser export, share renderer) into typed modules; each is already a self-contained function.
+
+Checks: `pnpm typecheck` and `pnpm lint` (ESLint with the Next.js rules; `eslint.config.mjs`).
 
 ## Deploy
 
