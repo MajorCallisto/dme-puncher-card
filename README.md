@@ -22,7 +22,12 @@ Everything in the editor works with no keys. Email and the library switch on whe
 | **Email it to me** | `RESEND_API_KEY`, `EMAIL_FROM` (a sender on a domain verified with [Resend](https://resend.com)) |
 | **Save to library**, `/patterns`, `/studio` | Sanity project id, dataset, `SANITY_WRITE_TOKEN` |
 
-Set `EMAIL_ALLOWLIST` in production. Without it, anyone who finds the site can send an email to any address.
+**Before switching these on in production:**
+
+- **Email needs `EMAIL_ALLOWLIST`.** In production the email route stays off until `EMAIL_ALLOWLIST` names who may receive shares, so the form cannot be used to send mail to strangers.
+- **Both routes accept requests only from the app itself** (same origin), limit how often one address can call them, and cap the size of what they accept (1 MB for a pattern, 8 MB for a share image).
+- **The rate limit is per server instance.** It resets on restart, and on serverless hosting each instance counts separately. A busy public deployment should move it to a shared store.
+- **Saving can only change patterns.** A save with an id is applied only when that id is an existing `pattern` document.
 
 ## Cards, presets and editing
 
@@ -100,11 +105,14 @@ A card is the pattern rows plus two fully punched rows at each end. To join it i
 | `src/app/api/share/email/route.ts` | Email it to me (Resend). |
 | `src/app/api/patterns/route.ts` | Save to library (Sanity). |
 | `src/app/patterns/` | Library list, and `/patterns/[id]` to reopen a saved pattern in the editor. |
-| `sanity/` | Sanity client, `pattern` and `cardSpec` schemas; studio at `/studio`. |
+| `src/lib/api-guard.ts` | Shared checks for the two API routes: same origin, rate limit, capped body size. |
+| `src/lib/pattern.ts` | The stored pattern's shape and limits, validated on save and on load. |
+| `sanity/` | Sanity client and the `pattern` schema; studio at `/studio` (the Vision query tool loads in development only). |
+| `scripts/check-editor.mjs` | Browser checks: returning to the editor, dialogs and focus, keyboard focus rings, the not-found page and security headers. |
 
 `engine.js` was generated from the live preview and still finds its elements by id and class name, so keep those when editing the shell. Over time, the natural refactor is to move pieces of the engine (knit renderer, laser export, share renderer) into typed modules; each is already a self-contained function.
 
-Checks: `pnpm typecheck` and `pnpm lint` (ESLint with the Next.js rules; `eslint.config.mjs`).
+Checks: `pnpm typecheck` and `pnpm lint` (ESLint with the Next.js rules; `eslint.config.mjs`). For the browser checks, run `pnpm build`, start the app with `pnpm start -p 3320`, then run `pnpm check:editor http://localhost:3320` in a second terminal.
 
 ## Deploy
 

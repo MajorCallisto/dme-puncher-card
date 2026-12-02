@@ -89,3 +89,20 @@ The editor now reflows for tablets and phones. It follows the behaviour of the p
 **Not yet checked on a real device:** iOS Safari's toolbar and safe areas, and real multi-touch. Testing so far is headless Chrome with touch emulation at 390 × 844, 360 × 740, 844 × 390, 820 × 1100, 1000 × 760 and 1440 × 900.
 
 Results after the changes in sections 1 to 4 (not re-run since section 5): Lighthouse desktop 100 in every category; mobile 100 for accessibility, best practices and SEO (performance 71 to 80 on a throttled phone); Sa11y 0 errors and 0 warnings.
+
+## 6. Pre-launch audit fixes (December 2, 2026)
+
+Items 1 to 4 belong in the preview as well; the rest are specific to the Next.js packaging.
+
+1. **The editor can be opened more than once in a visit.** Returning to the editor from the pattern library used to show an empty editor. The engine now tears itself down when the page is left (listeners, timers and saved globals) and starts cleanly each time, so each pattern opens with its own title and saves to its own record.
+2. **Dialogs hold keyboard focus.** The laser and share dialogs move focus inside when they open, keep Tab inside, close on Escape and return focus to the button that opened them, the same way the phone's bottom sheet does.
+3. **Fields show a focus ring.** Number, colour and name fields now show the same ring as buttons when reached by keyboard.
+4. **The wayfinding mark.** The dot beside "DME Puncher Card" is now the DME wayfinding mark, a TMU Gold ring with a TMU Blue disc, in the header and on share images.
+5. **Saving to the library is protected.** A save can only create a pattern or update an existing pattern; it can no longer touch other records. Requests must come from the app itself, are rate limited and have size limits.
+6. **Email sharing is protected.** In production it stays off until `EMAIL_ALLOWLIST` is set. Requests must come from the app itself, are rate limited, and the attachment is checked to be a PNG.
+7. **A missing or damaged pattern shows a "not found" page** instead of a server error.
+8. **Security headers** are sent on every page (content security policy, no framing, referrer and permissions policies).
+9. **Start-up on phones is lighter.** The knit preview, preset thumbnails and background animation wait until the card is on screen.
+10. **Housekeeping.** Two unused packages and the unused card spec schema were removed; the Sanity Vision tool loads in development only; linting runs through the ESLint command line; `pnpm check:editor` runs the browser checks.
+
+Results after section 6, against a production build: 39 of 39 browser checks pass; Sa11y reports no errors or warnings; Lighthouse desktop is 100 in every category; Lighthouse mobile is 100 for accessibility, best practices and SEO, with performance 76 and 84 across two runs (71 and 79 before).
