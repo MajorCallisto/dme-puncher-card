@@ -3,6 +3,7 @@
 // It is plain DOM + Canvas code: mountEditor() wires it to the markup rendered by src/components/Editor.tsx.
 // Layout and breakpoints are Tailwind classes; the few class strings built here are scanned by Tailwind too.
 /* eslint-disable */
+import { esc, fmt, outlinePath, sfPath, sfWidth } from "./laser";
 /* Mounting. One editor is live at a time. mountEditor() wires the engine to the shell that is in the document and returns
    a teardown, which removes every listener, timer and animation frame the engine added, puts the shell back to the state
    React rendered it in, and clears the window globals. Mounting twice on the same shell returns the same teardown; mounting
@@ -522,49 +523,12 @@ document.getElementById("flattenBtn").onclick=()=>{pushHistory();S.raster=new Ui
 document.getElementById("clearBtn").onclick=()=>{pushHistory();S.raster=newGrid();S.layers=[];S.sel=null;compose();toast("Card cleared")};
 
 /* ============ laser export ============ */
-const fmt=n=>Number(n.toFixed(3)).toString();
-const esc=s=>s.replace(/[<>&"']/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;","'":"&#39;"})[c]);
+/* fmt, esc, outlinePath and the stroke font (sfPath, sfWidth) are pure and live in ./laser.ts, imported at the top of this file. */
 /* x: from the left edge. Physical row i counts from the BOTTOM edge (0 = bottom feed row); y is SVG (from the top). */
 const feedXL=()=>SPEC.feedInset, feedXR=()=>SPEC.width-SPEC.feedInset;
 const holeX=c=>SPEC.feedInset+SPEC.patternOffset+c*SPEC.holePitchX, physY=i=>cardH()-SPEC.endMargin-i*SPEC.holePitchY;
 /* As on Brother cards, pattern row 1 sits rowOffset rows above the bottom punched rows; the last rows wrap round below it. */
 const prow=r=>SPEC.fullRows+((r+SPEC.rowOffset)%ROWS+ROWS)%ROWS;
-/* The card outline as ONE closed path: full width through the body, stepped in by indentDepth on both sides
-   for indentLength at each end (with a short angled step), and small radii at the four corners. mm, y down. */
-function outlinePath(sp,W,H){
-  const d=sp.indentDepth,L=sp.indentLength,T=sp.indentTaper,r=Math.min(sp.cornerRadius,L*.8);
-  return [`M${fmt(d+r)},0`,`L${fmt(W-d-r)},0`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(W-d)},${fmt(r)}`,`L${fmt(W-d)},${fmt(L)}`,`L${fmt(W)},${fmt(L+T)}`,
-    `L${fmt(W)},${fmt(H-L-T)}`,`L${fmt(W-d)},${fmt(H-L)}`,`L${fmt(W-d)},${fmt(H-r)}`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(W-d-r)},${fmt(H)}`,
-    `L${fmt(d+r)},${fmt(H)}`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(d)},${fmt(H-r)}`,`L${fmt(d)},${fmt(H-L)}`,`L0,${fmt(H-L-T)}`,
-    `L0,${fmt(L+T)}`,`L${fmt(d)},${fmt(L)}`,`L${fmt(d)},${fmt(r)}`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(d+r)},0`,"Z"].join(" ");
-}
-/* Single-line vector font for the laser file. LightBurn does not reliably import SVG <text>, so row numbers and the label
-   are exported as engraved strokes. Glyphs sit on a 4 × 6 grid (x right, y up, baseline 0); each stroke is a flat list of x,y pairs. */
-const SF={
-"0":[[1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,1,1,0]],"1":[[1,5,2,6,2,0],[1,0,3,0]],"2":[[0,5,1,6,3,6,4,5,4,4,0,0,4,0]],
-"3":[[0,5,1,6,3,6,4,5,4,4,3,3,4,2,4,1,3,0,1,0,0,1],[1,3,3,3]],"4":[[3,0,3,6,0,2,4,2]],"5":[[4,6,0,6,0,3,3,3,4,2,4,1,3,0,0,0]],
-"6":[[4,5,3,6,1,6,0,5,0,1,1,0,3,0,4,1,4,2,3,3,0,3]],"7":[[0,6,4,6,1,0]],
-"8":[[1,3,0,4,0,5,1,6,3,6,4,5,4,4,3,3,1,3,0,2,0,1,1,0,3,0,4,1,4,2,3,3]],"9":[[0,1,1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,4,1,3,4,3]],
-A:[[0,0,0,4,2,6,4,4,4,0],[0,3,4,3]],B:[[0,0,0,6,3,6,4,5,4,4,3,3,0,3],[3,3,4,2,4,1,3,0,0,0]],C:[[4,5,3,6,1,6,0,5,0,1,1,0,3,0,4,1]],
-D:[[0,0,0,6,2,6,4,4,4,2,2,0,0,0]],E:[[4,6,0,6,0,0,4,0],[0,3,3,3]],F:[[4,6,0,6,0,0],[0,3,3,3]],
-G:[[4,5,3,6,1,6,0,5,0,1,1,0,3,0,4,1,4,3,2,3]],H:[[0,0,0,6],[4,0,4,6],[0,3,4,3]],I:[[1,6,3,6],[2,6,2,0],[1,0,3,0]],
-J:[[4,6,4,1,3,0,1,0,0,1]],K:[[0,0,0,6],[4,6,0,2],[1,3,4,0]],L:[[0,6,0,0,4,0]],M:[[0,0,0,6,2,3,4,6,4,0]],N:[[0,0,0,6,4,0,4,6]],
-O:[[1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,1,1,0]],P:[[0,0,0,6,3,6,4,5,4,4,3,3,0,3]],Q:[[1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,1,1,0],[2,2,4,0]],
-R:[[0,0,0,6,3,6,4,5,4,4,3,3,0,3],[2,3,4,0]],S:[[4,5,3,6,1,6,0,5,0,4,1,3,3,3,4,2,4,1,3,0,1,0,0,1]],T:[[0,6,4,6],[2,6,2,0]],
-U:[[0,6,0,1,1,0,3,0,4,1,4,6]],V:[[0,6,2,0,4,6]],W:[[0,6,1,0,2,4,3,0,4,6]],X:[[0,0,4,6],[0,6,4,0]],Y:[[0,6,2,3,4,6],[2,3,2,0]],
-Z:[[0,6,4,6,0,0,4,0]],".":[[2,0,2,.5]],",":[[2,.5,2,0,1.4,-1]],"-":[[1,3,3,3]],"·":[[2,2.8,2,3.4]],"/":[[0,0,4,6]],
-"(":[[3,6,2,5,2,1,3,0]],")":[[1,6,2,5,2,1,1,0]],"+":[[2,1,2,5],[0,3,4,3]],"'":[[2,6,2,5]],":":[[2,1,2,1.5],[2,4,2,4.5]],
-"!":[[2,6,2,2],[2,.5,2,0]],"?":[[0,5,1,6,3,6,4,5,4,4,2,3,2,2],[2,.5,2,0]],"#":[[1.2,0,1.8,6],[2.4,0,3,6],[0,2,4,2],[0,4,4,4]],
-"&":[[4,0,1,4,1,5,2,6,3,5,3,4,0,2,0,1,1,0,2,0,4,2]],"×":[[1,2,3,4],[1,4,3,2]]};
-const SF_ADV=5.5,SF_SPACE=4;
-function sfChar(ch){if(ch===" ")return null;const u=ch.toUpperCase();if(SF[u])return SF[u];if(ch==="—"||ch==="–")return SF["-"];if(ch==="’"||ch==="‘")return SF["'"];return SF["?"]}
-function sfWidth(s,u){let w=0;for(const ch of s)w+=(ch===" "?SF_SPACE:SF_ADV)*u;return Math.max(0,w-1.5*u)}
-/* Path data for a string. (x,y) is the baseline start in mm; cap is the cap height in mm; rot=-90 runs the text bottom to top. */
-function sfPath(s,x,y,cap,rot=0){const u=cap/6;let cx=0,d="";
-  const pt=(gx,gy)=>{const px=cx+gx*u,py=-gy*u;return rot===-90?[x+py,y-px]:[x+px,y+py]};
-  for(const ch of s){const g=sfChar(ch);if(g)for(const st of g){for(let i=0;i<st.length;i+=2){const[px,py]=pt(st[i],st[i+1]);d+=(i?"L":"M")+fmt(px)+","+fmt(py)}}
-    cx+=(ch===" "?SF_SPACE:SF_ADV)*u}
-  return d}
 function laserSvg(opts){
   const sp=SPEC,Wm=sp.width,Hm=cardH(),total=physRows(),o=[];
   o.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${fmt(Wm)}mm" height="${fmt(Hm)}mm" viewBox="0 0 ${fmt(Wm)} ${fmt(Hm)}">`,`<title>${esc(S.title)} — ${esc(sp.name)}</title>`);
