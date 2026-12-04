@@ -22,7 +22,12 @@ Everything in the editor works with no keys. Email and the library switch on whe
 | **Email it to me** | `RESEND_API_KEY`, `EMAIL_FROM` (a sender on a domain verified with [Resend](https://resend.com)) |
 | **Save to library**, `/patterns`, `/studio` | Sanity project id, dataset, `SANITY_WRITE_TOKEN` |
 
-Set `EMAIL_ALLOWLIST` in production. Without it, anyone who finds the site can send an email to any address.
+**Before switching these on in production:**
+
+- **Email needs `EMAIL_ALLOWLIST`.** In production the email route stays off until `EMAIL_ALLOWLIST` names who may receive shares, so the form cannot be used to send mail to strangers.
+- **Both routes accept requests only from the app itself** (same origin), limit how often one address can call them, and cap the size of what they accept (1 MB for a pattern, 8 MB for a share image).
+- **The rate limit is per server instance.** It resets on restart, and on serverless hosting each instance counts separately. A busy public deployment should move it to a shared store.
+- **Saving can only change patterns.** A save with an id is applied only when that id is an existing `pattern` document.
 
 ## Cards, presets and editing
 
@@ -100,11 +105,47 @@ A card is the pattern rows plus two fully punched rows at each end. To join it i
 | `src/app/api/share/email/route.ts` | Email it to me (Resend). |
 | `src/app/api/patterns/route.ts` | Save to library (Sanity). |
 | `src/app/patterns/` | Library list, and `/patterns/[id]` to reopen a saved pattern in the editor. |
-| `sanity/` | Sanity client, `pattern` and `cardSpec` schemas; studio at `/studio`. |
+| `src/lib/api-guard.ts` | Shared checks for the two API routes: same origin, rate limit, capped body size. |
+| `src/lib/pattern.ts` | The stored pattern's shape and limits, validated on save and on load. |
+| `src/editor/laser.ts` | Pure helpers for the laser file, used by the engine: number formatting, the card outline and the stroke font for row numbers and the label. |
+| `*.test.ts`, `*.test.tsx` | Jest tests, each beside the file it covers. Set up in `jest.config.mjs` and `jest.setup.ts`. |
+| `sanity/` | Sanity client and the `pattern` schema; studio at `/studio` (the Vision query tool loads in development only). |
+| `scripts/check-editor.mjs` | Browser checks: returning to the editor, dialogs and focus, keyboard focus rings, the not-found page and security headers. |
 
 `engine.js` was generated from the live preview and still finds its elements by id and class name, so keep those when editing the shell. Over time, the natural refactor is to move pieces of the engine (knit renderer, laser export, share renderer) into typed modules; each is already a self-contained function.
 
-Checks: `pnpm typecheck` and `pnpm lint` (ESLint with the Next.js rules; `eslint.config.mjs`).
+Checks: `pnpm typecheck`, `pnpm lint` (ESLint with the Next.js rules; `eslint.config.mjs`) and `pnpm test` (see Tests below). For the browser checks, run `pnpm build`, start the app with `pnpm start -p 3320`, then run `pnpm check:editor http://localhost:3320` in a second terminal.
+
+## Tests
+
+```bash
+pnpm test            # run every test once
+pnpm test:watch      # re-run tests as files change
+pnpm test:ci         # run once with a coverage report, as the CI workflow does
+```
+
+The tests use Jest with the Next.js preset. They need no keys and no `.env` file, and they never reach a real service: the Sanity clients and the mail service are replaced with stand-ins, and any other network call fails the test.
+
+**What is covered**
+
+| Area | What the tests check |
+| --- | --- |
+| `src/lib/pattern.ts` | Row counts (36 and 200 accepted, 35 and 201 refused), raster length and characters, title clean-up and length, layer shapes and limits, repeat settings, preview and card spec settings, library ids, and reading stored patterns, including damaged ones. |
+| `src/lib/api-guard.ts` | The same-origin check (matching and foreign origins, a missing `Origin`, proxies, `ALLOWED_ORIGINS`), the rate limit (up to the limit, blocked after, reset after the window, behaviour when full), the size-capped body reader (under, at and over the cap, and a `Content-Length` that does not match the body) and the error replies. |
+| `POST /api/patterns` | Every refusal (501, 403, 415, 400, 413, 429, 404, 502), that a new pattern is always created as a `pattern` with only the known fields, and that an update looks the id up first and changes nothing unless it is an existing pattern. |
+| `POST /api/share/email` | Every refusal (501, 403, 400, 413, 429, 502), the production allowlist, the PNG check on the file's first bytes, and that the message sent to Resend carries the cleaned title, a file name built by the server and the image unchanged. |
+| `/patterns/[id]` | An id that cannot be a library id never reaches Sanity; a missing or unreadable pattern, or Sanity not answering, gives the "not found" page; a readable pattern is handed to the editor. |
+| `src/components/Editor.tsx` | The shell has every element the engine looks up by id, and React starts and stops the engine at the right times. |
+| `src/editor/laser.ts` | Number formatting, the card outline path and the stroke font. |
+
+**What is not covered**
+
+- **The editor engine** (`src/editor/engine.js`): drawing, tools, the knit preview, the laser file as a whole and the share images. It depends on a real browser's canvas and layout, so it is checked in a browser by `pnpm check:editor` rather than in Jest.
+- **Real devices**: iOS Safari, Android Chrome and real multi-touch still need checking by hand.
+- **Real services**: no test sends an email or writes to Sanity. Check both once against the real accounts after setting the keys.
+- **The library list** (`/patterns`) and the Sanity Studio.
+
+The workflow in `.github/workflows/ci.yml` runs the typecheck, lint, tests and build on every pull request and on pushes to `main`.
 
 ## Deploy
 

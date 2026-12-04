@@ -3,6 +3,7 @@
 // It is plain DOM + Canvas code: mountEditor() wires it to the markup rendered by src/components/Editor.tsx.
 // Layout and breakpoints are Tailwind classes; the few class strings built here are scanned by Tailwind too.
 /* eslint-disable */
+import { esc, fmt, outlinePath, sfPath, sfWidth } from "./laser";
 /* Mounting. One editor is live at a time. mountEditor() wires the engine to the shell that is in the document and returns
    a teardown, which removes every listener, timer and animation frame the engine added, puts the shell back to the state
    React rendered it in, and clears the window globals. Mounting twice on the same shell returns the same teardown; mounting
@@ -13,7 +14,6 @@ export const mountEditor = () => {
   const appRoot = document.getElementById("app");
   if (!appRoot) return () => {};
   if (live) { if (live.root === appRoot) return live.teardown; live.teardown(); }
-  let __p="begin";performance.mark("begin");const __m=n=>{performance.mark(n);performance.measure(__p+">"+n,__p,n);__p=n};
   const shell = appRoot.closest(".dme-root") || document.body;
   /* Every addEventListener below takes this signal, so one abort() removes them all (window, document, media queries, fonts). */
   const ac = new AbortController(), sig = ac.signal;
@@ -100,11 +100,11 @@ function rasterize(){
   const dxs=[0];if(S.tiling.left)dxs.push(COLS);if(S.tiling.right)dxs.push(-COLS);
   const dys=[0];if(S.tiling.bottom)dys.push(ROWS);if(S.tiling.top)dys.push(-ROWS);
   for(const l of S.layers){if(!l.visible)continue;for(const dx of dxs)for(const dy of dys){ctx.save();ctx.setTransform(RS,0,0,-RS,0,ROWS*RS);ctx.translate(l.transform.x+dx,l.transform.y+dy);ctx.rotate(rad(l.transform.rotation));ctx.scale(l.transform.scaleX,l.transform.scaleY);drawLayer(ctx,l);ctx.restore()}}
-  __m("ras-drawn");const img=ctx.getImageData(0,0,rc.width,rc.height).data;__m("ras-read");
+  const img=ctx.getImageData(0,0,rc.width,rc.height).data;
   for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){const px=c*RS+RS/2|0,py=(ROWS-1-r)*RS+RS/2|0;g[r*COLS+c]=img[(py*rc.width+px)*4+3]>127?1:0}
   return g;
 }
-function compose(){saveSoon();__m("c0");const v=rasterize();__m("rasterized");const out=newGrid();for(let i=0;i<out.length;i++)out[i]=(S.raster[i]|v[i])?1:0;S.composite=out;render();}
+function compose(){saveSoon();const v=rasterize();const out=newGrid();for(let i=0;i<out.length;i++)out[i]=(S.raster[i]|v[i])?1:0;S.composite=out;render();}
 function pushHistory(){S.history.push({rows:ROWS,raster:new Uint8Array(S.raster),layers:JSON.parse(JSON.stringify(S.layers))});if(S.history.length>40)S.history.shift()}
 
 /* ============ card svg: the real KH260 card, drawn from SPEC ============ */
@@ -307,7 +307,7 @@ const TOOLS=[["hand","Hand","Drag to move around the card. Space+drag or the mid
   ["pen","Pen","Click to place points. Double-click or Enter closes the shape, Shift+Enter leaves it open, Esc cancels."],["line","Line","Drag a straight line."],["rect","Rect","Drag a box."],["ellipse","Ellipse","Drag a box; the ellipse fits inside."],["polygon","Poly","Drag a box; set the sides in the layer panel."],["star","Star","Drag a box; set the points and inner radius in the layer panel."],["text","Type","Click to place type, then edit it in the layer panel."]];
 /* Phone: the rail is a grid along the bottom, so tools are 44px targets and the hover labels go. */
 const TOOL_CLS="tool phone:h-11 phone:w-auto phone:min-w-11 phone:rounded-xl phone:[&_small]:hidden phone:[&_svg]:size-[21px]";
-__m("pre-rail");const rail=document.getElementById("rail");
+const rail=document.getElementById("rail");
 for(const[id,label,hint]of TOOLS){const b=document.createElement("button");b.className=TOOL_CLS;b.dataset.tool=id;b.setAttribute("aria-label",label);b.innerHTML=`<svg viewBox="0 0 24 24">${ICON[id]}</svg><small>${label}</small>`;b.title=hint+` (${Object.entries({h:"hand",v:"select",m:"marquee",b:"pencil",e:"eraser",p:"pen",i:"line",r:"rect",o:"ellipse",g:"polygon",s:"star",t:"text"}).find(x=>x[1]===id)[0].toUpperCase()})`;b.onclick=()=>setTool(id);rail.append(b)}
 const railRule=document.createElement("hr");railRule.className="phone:hidden";rail.append(railRule);
 const up=document.createElement("button");up.className=TOOL_CLS+" yellow";up.setAttribute("aria-label","Upload SVG");up.innerHTML=`<svg viewBox="0 0 24 24">${ICON.upload}</svg><small>SVG</small>`;up.title="Upload a vector file";up.onclick=()=>document.getElementById("svgfile").click();rail.append(up);
@@ -413,7 +413,7 @@ function renderProps(){
 }
 
 /* ============ knit preview ============ */
-__m("pre-kc");const kc=document.getElementById("knit"),kctx=kc.getContext("2d");__m("kc");
+const kc=document.getElementById("knit"),kctx=kc.getContext("2d");
 let knitTimer=null;
 function shade(hex,amt){const n=parseInt(hex.slice(1),16);let r=n>>16,g=n>>8&255,b=n&255;const f=v=>Math.max(0,Math.min(255,Math.round(v+(amt>0?(255-v)*amt:v*amt))));return `rgb(${f(r)},${f(g)},${f(b)})`}
 const TECH={
@@ -523,49 +523,12 @@ document.getElementById("flattenBtn").onclick=()=>{pushHistory();S.raster=new Ui
 document.getElementById("clearBtn").onclick=()=>{pushHistory();S.raster=newGrid();S.layers=[];S.sel=null;compose();toast("Card cleared")};
 
 /* ============ laser export ============ */
-const fmt=n=>Number(n.toFixed(3)).toString();
-const esc=s=>s.replace(/[<>&"']/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;","'":"&#39;"})[c]);
+/* fmt, esc, outlinePath and the stroke font (sfPath, sfWidth) are pure and live in ./laser.ts, imported at the top of this file. */
 /* x: from the left edge. Physical row i counts from the BOTTOM edge (0 = bottom feed row); y is SVG (from the top). */
 const feedXL=()=>SPEC.feedInset, feedXR=()=>SPEC.width-SPEC.feedInset;
 const holeX=c=>SPEC.feedInset+SPEC.patternOffset+c*SPEC.holePitchX, physY=i=>cardH()-SPEC.endMargin-i*SPEC.holePitchY;
 /* As on Brother cards, pattern row 1 sits rowOffset rows above the bottom punched rows; the last rows wrap round below it. */
 const prow=r=>SPEC.fullRows+((r+SPEC.rowOffset)%ROWS+ROWS)%ROWS;
-/* The card outline as ONE closed path: full width through the body, stepped in by indentDepth on both sides
-   for indentLength at each end (with a short angled step), and small radii at the four corners. mm, y down. */
-function outlinePath(sp,W,H){
-  const d=sp.indentDepth,L=sp.indentLength,T=sp.indentTaper,r=Math.min(sp.cornerRadius,L*.8);
-  return [`M${fmt(d+r)},0`,`L${fmt(W-d-r)},0`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(W-d)},${fmt(r)}`,`L${fmt(W-d)},${fmt(L)}`,`L${fmt(W)},${fmt(L+T)}`,
-    `L${fmt(W)},${fmt(H-L-T)}`,`L${fmt(W-d)},${fmt(H-L)}`,`L${fmt(W-d)},${fmt(H-r)}`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(W-d-r)},${fmt(H)}`,
-    `L${fmt(d+r)},${fmt(H)}`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(d)},${fmt(H-r)}`,`L${fmt(d)},${fmt(H-L)}`,`L0,${fmt(H-L-T)}`,
-    `L0,${fmt(L+T)}`,`L${fmt(d)},${fmt(L)}`,`L${fmt(d)},${fmt(r)}`,`A${fmt(r)},${fmt(r)} 0 0 1 ${fmt(d+r)},0`,"Z"].join(" ");
-}
-/* Single-line vector font for the laser file. LightBurn does not reliably import SVG <text>, so row numbers and the label
-   are exported as engraved strokes. Glyphs sit on a 4 × 6 grid (x right, y up, baseline 0); each stroke is a flat list of x,y pairs. */
-const SF={
-"0":[[1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,1,1,0]],"1":[[1,5,2,6,2,0],[1,0,3,0]],"2":[[0,5,1,6,3,6,4,5,4,4,0,0,4,0]],
-"3":[[0,5,1,6,3,6,4,5,4,4,3,3,4,2,4,1,3,0,1,0,0,1],[1,3,3,3]],"4":[[3,0,3,6,0,2,4,2]],"5":[[4,6,0,6,0,3,3,3,4,2,4,1,3,0,0,0]],
-"6":[[4,5,3,6,1,6,0,5,0,1,1,0,3,0,4,1,4,2,3,3,0,3]],"7":[[0,6,4,6,1,0]],
-"8":[[1,3,0,4,0,5,1,6,3,6,4,5,4,4,3,3,1,3,0,2,0,1,1,0,3,0,4,1,4,2,3,3]],"9":[[0,1,1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,4,1,3,4,3]],
-A:[[0,0,0,4,2,6,4,4,4,0],[0,3,4,3]],B:[[0,0,0,6,3,6,4,5,4,4,3,3,0,3],[3,3,4,2,4,1,3,0,0,0]],C:[[4,5,3,6,1,6,0,5,0,1,1,0,3,0,4,1]],
-D:[[0,0,0,6,2,6,4,4,4,2,2,0,0,0]],E:[[4,6,0,6,0,0,4,0],[0,3,3,3]],F:[[4,6,0,6,0,0],[0,3,3,3]],
-G:[[4,5,3,6,1,6,0,5,0,1,1,0,3,0,4,1,4,3,2,3]],H:[[0,0,0,6],[4,0,4,6],[0,3,4,3]],I:[[1,6,3,6],[2,6,2,0],[1,0,3,0]],
-J:[[4,6,4,1,3,0,1,0,0,1]],K:[[0,0,0,6],[4,6,0,2],[1,3,4,0]],L:[[0,6,0,0,4,0]],M:[[0,0,0,6,2,3,4,6,4,0]],N:[[0,0,0,6,4,0,4,6]],
-O:[[1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,1,1,0]],P:[[0,0,0,6,3,6,4,5,4,4,3,3,0,3]],Q:[[1,0,3,0,4,1,4,5,3,6,1,6,0,5,0,1,1,0],[2,2,4,0]],
-R:[[0,0,0,6,3,6,4,5,4,4,3,3,0,3],[2,3,4,0]],S:[[4,5,3,6,1,6,0,5,0,4,1,3,3,3,4,2,4,1,3,0,1,0,0,1]],T:[[0,6,4,6],[2,6,2,0]],
-U:[[0,6,0,1,1,0,3,0,4,1,4,6]],V:[[0,6,2,0,4,6]],W:[[0,6,1,0,2,4,3,0,4,6]],X:[[0,0,4,6],[0,6,4,0]],Y:[[0,6,2,3,4,6],[2,3,2,0]],
-Z:[[0,6,4,6,0,0,4,0]],".":[[2,0,2,.5]],",":[[2,.5,2,0,1.4,-1]],"-":[[1,3,3,3]],"·":[[2,2.8,2,3.4]],"/":[[0,0,4,6]],
-"(":[[3,6,2,5,2,1,3,0]],")":[[1,6,2,5,2,1,1,0]],"+":[[2,1,2,5],[0,3,4,3]],"'":[[2,6,2,5]],":":[[2,1,2,1.5],[2,4,2,4.5]],
-"!":[[2,6,2,2],[2,.5,2,0]],"?":[[0,5,1,6,3,6,4,5,4,4,2,3,2,2],[2,.5,2,0]],"#":[[1.2,0,1.8,6],[2.4,0,3,6],[0,2,4,2],[0,4,4,4]],
-"&":[[4,0,1,4,1,5,2,6,3,5,3,4,0,2,0,1,1,0,2,0,4,2]],"×":[[1,2,3,4],[1,4,3,2]]};
-const SF_ADV=5.5,SF_SPACE=4;
-function sfChar(ch){if(ch===" ")return null;const u=ch.toUpperCase();if(SF[u])return SF[u];if(ch==="—"||ch==="–")return SF["-"];if(ch==="’"||ch==="‘")return SF["'"];return SF["?"]}
-function sfWidth(s,u){let w=0;for(const ch of s)w+=(ch===" "?SF_SPACE:SF_ADV)*u;return Math.max(0,w-1.5*u)}
-/* Path data for a string. (x,y) is the baseline start in mm; cap is the cap height in mm; rot=-90 runs the text bottom to top. */
-function sfPath(s,x,y,cap,rot=0){const u=cap/6;let cx=0,d="";
-  const pt=(gx,gy)=>{const px=cx+gx*u,py=-gy*u;return rot===-90?[x+py,y-px]:[x+px,y+py]};
-  for(const ch of s){const g=sfChar(ch);if(g)for(const st of g){for(let i=0;i<st.length;i+=2){const[px,py]=pt(st[i],st[i+1]);d+=(i?"L":"M")+fmt(px)+","+fmt(py)}}
-    cx+=(ch===" "?SF_SPACE:SF_ADV)*u}
-  return d}
 function laserSvg(opts){
   const sp=SPEC,Wm=sp.width,Hm=cardH(),total=physRows(),o=[];
   o.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${fmt(Wm)}mm" height="${fmt(Hm)}mm" viewBox="0 0 ${fmt(Wm)} ${fmt(Hm)}">`,`<title>${esc(S.title)} — ${esc(sp.name)}</title>`);
@@ -627,7 +590,7 @@ window.addEventListener("keydown",e=>{const o=overlays[overlays.length-1];if(!o)
   else if(e.shiftKey&&a===first){e.preventDefault();last.focus()}
   else if(!e.shiftKey&&a===last){e.preventDefault();first.focus()}},{capture:true,signal:sig});
 
-__m("pre-modal");const modal=document.getElementById("modal");let lastSvg="";
+const modal=document.getElementById("modal");let lastSvg="";
 const SPEC_FIELDS=[["width","Card width"],["holePitchX","Column pitch"],["holePitchY","Row pitch"],["holeDiameter","Pattern hole Ø"],["feedDiameter","Feed hole Ø"],["feedInset","Edge → feed hole"],["patternOffset","Feed hole → stitch 1"],["endMargin","End → first row"],["fullRows","Punched rows each end"],["loopDiameter","Loop hole Ø"],["loopOutset","Feed → loop hole"],["indentDepth","Indent depth"],["indentLength","Indent length"],["indentTaper","Indent step"],["cornerRadius","Corner radius"]];
 function buildSpec(){const g=document.getElementById("specgrid");g.innerHTML="";for(const[k,l]of SPEC_FIELDS){const w=document.createElement("label");w.className="f";w.innerHTML=`${l}<input type="number" step="0.05">`;const i=w.querySelector("input");i.value=SPEC[k];i.onchange=()=>{const v=parseFloat(i.value);if(!(v>0)&&k!=="fullRows"){i.value=SPEC[k];return}if(k==="width"&&document.getElementById("specScale")?.checked){const f=v/SPEC.width;for(const kk of["holePitchX","holePitchY","holeDiameter","feedDiameter","feedInset","patternOffset","endMargin","loopDiameter","loopOutset","indentDepth","indentLength","indentTaper","cornerRadius"])SPEC[kk]=+(SPEC[kk]*f).toFixed(3);buildSpec()}SPEC[k]=k==="fullRows"?Math.round(v):v;saveSpec();showLaser()};g.append(w)}
   for(const[k,l]of[["grid","Engrave a full grid (factory cards have guide lines only)"]]){const c=document.createElement("label");c.className="c";c.innerHTML=`<input type="checkbox">${l}`;const i=c.querySelector("input");i.checked=!!SPEC[k];i.onchange=()=>{SPEC[k]=i.checked;saveSpec();showLaser()};g.append(c)}}
@@ -763,7 +726,7 @@ document.getElementById("emailBox").addEventListener("submit",async e=>{e.preven
   nb.textContent="Sending…";try{const fd=new FormData();fd.append("to",to);fd.append("title",S.title);fd.append("image",await pngBlob(),shareName());const r=await fetch("/api/share/email",{method:"POST",body:fd});const j=await r.json().catch(()=>({}));nb.textContent=r.ok?`Sent to ${to}.`:(j.error||"Couldn’t send. Check the address and try again.")}catch{nb.textContent="Couldn’t reach the server. Try again."}},{signal:sig});
 
 /* ============ ambient background: drifting ring moiré ============ */
-__m("pre-bg");const bg=document.getElementById("bg"),bctx=bg.getContext("2d");__m("bg");let t0=performance.now();
+const bg=document.getElementById("bg"),bctx=bg.getContext("2d");let t0=performance.now();
 let bgOn=false;
 const sizeBg=()=>{if(!bgOn)return;bg.width=innerWidth*devicePixelRatio;bg.height=innerHeight*devicePixelRatio;if(reduce)tickBg(performance.now())}; // resizing clears a canvas; with reduced motion nothing else would redraw it
 window.addEventListener("resize",sizeBg,{signal:sig});
@@ -796,7 +759,7 @@ function loadPreset(i){const p=PRESETS[i];pushHistory();applyRows(p.rows);S.rast
   document.querySelectorAll(".preset").forEach((b,j)=>b.classList.toggle("on",j===i));toast(`Loaded ${p.name}. Undo to go back.`)}
 /* The buttons go in at once, each with a canvas already at its final size, so nothing moves later. The thumbnails
    themselves (several thousand small rectangles) are painted in an idle moment after the card is up. */
-__m("pre-presets");const PRESET_PX=3,presetThumbs=[];
+const PRESET_PX=3,presetThumbs=[];
 PRESETS.forEach((p,i)=>{const b=document.createElement("button");b.className="preset";b.title=`Load factory card ${p.name} (${p.rows} rows)`;
   const c=document.createElement("canvas");c.width=COLS*PRESET_PX;c.height=p.rows*PRESET_PX;presetThumbs.push(c);
   const t=document.createElement("span");t.textContent=p.name;const sm=document.createElement("small");sm.textContent=`${p.rows} rows`;b.append(c,t,sm);b.onclick=()=>loadPreset(i);document.getElementById("presets").append(b)});
@@ -806,7 +769,7 @@ const drawPresetThumbs=()=>PRESETS.forEach((p,i)=>{const k=PRESET_PX,x=presetThu
 /* ============ library (packaged app: Sanity via /api/patterns) ============ */
 /* docId is the library document this editor saves to: the pattern it was opened from, or the one its first save created.
    It belongs to this mount, so a later visit to the editor can never save over it. window.DME_DOC_ID mirrors it for checks. */
-__m("presets");let docId=null;
+let docId=null;
 if(window.DME_SERVER){const lb=document.getElementById("libBtn");lb.hidden=false;lb.onclick=async()=>{lb.disabled=true;try{const r=await fetch("/api/patterns",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:docId||undefined,title:S.title,rows:ROWS,raster:Array.from(S.raster).join(""),layers:S.layers,tiling:S.tiling,knit:S.knit,spec:SPEC})});const j=await r.json().catch(()=>({}));if(dead)return;if(r.ok){docId=j.id;window.DME_DOC_ID=j.id;toast("Saved to library")}else toast(j.error||"Couldn’t save")}catch{if(dead)return;toast("Couldn’t reach the server")}lb.disabled=false}}
 
 /* ============ persistence (this browser only) ============ */
@@ -920,11 +883,11 @@ stage.addEventListener("pointerup",liftTouch,{capture:true,signal:sig});stage.ad
 document.fonts?.addEventListener?.("loadingdone",e=>{if(e.fontfaces&&e.fontfaces.length&&S.layers.some(l=>l.kind==="text"))compose()},{signal:sig});
 
 /* ============ boot ============ */
-const start=saved=>{__m("body-done");
+const start=saved=>{
   S.booting=true; // the knit preview is the costliest draw: paint the card first, then the fabric in a later task
   const local=loadLocal();
   const wantRows=(saved&&saved.rows)||(window.DME_INITIAL&&window.DME_INITIAL.rows)||(local&&local.rows)||ROWS;if(wantRows>=MIN_ROWS&&wantRows<=MAX_ROWS){ROWS=wantRows;SPEC.rows=wantRows;rc.height=ROWS*RS}
-  __m("pre-build");buildCard();__m("buildCard");document.getElementById("cardRows").value=ROWS;document.getElementById("stRows").textContent=`24 × ${ROWS}`;
+  buildCard();document.getElementById("cardRows").value=ROWS;document.getElementById("stRows").textContent=`24 × ${ROWS}`;
   if(local)applyPrefs(local);
   if(window.DME_INITIAL){const d=window.DME_INITIAL;saved={raster:String(d.raster||"").split("").map(Number),layers:d.layers||[],tiling:d.tiling,title:d.title};if(d.knit)applyPrefs({knit:d.knit});docId=d.id||null;window.DME_DOC_ID=d.id}
   if(!(saved&&saved.raster)&&local&&local.raster&&local.raster.length===COLS*ROWS)saved=local;
@@ -939,10 +902,10 @@ const start=saved=>{__m("body-done");
     for(let c=1;c<COLS;c+=2)S.raster[2*COLS+c]=1;
     for(let c=0;c<COLS;c+=2)S.raster[4*COLS+c]=1;
   }
-  cardNote();__m("pre-setTool");setTool("pencil");__m("setTool");compose();__m("compose");if(!(local&&local.fz))fitFz();__m("fitFz");syncBreakpoint();__m("syncBp");
+  cardNote();setTool("pencil");compose();if(!(local&&local.fz))fitFz();syncBreakpoint();
   // a phone always opens with the whole card in view; a desktop restores the saved zoom
   if(local&&local.zoom&&!PHONE.matches)setZoom(local.zoom),centreCard();else fitZoom();
-  __m("zoom");document.fonts?.ready.then(()=>{if(!dead&&PHONE.matches)fitZoom()});
+  document.fonts?.ready.then(()=>{if(!dead&&PHONE.matches)fitZoom()});
   /* The card is up. Everything else waits its turn, one idle moment each so no single task holds the page: the fabric
      (S.booting keeps render() from drawing it before then), the factory card thumbnails, then the background. */
   requestAnimationFrame(()=>whenIdle(()=>{S.booting=false;drawKnitNow();
