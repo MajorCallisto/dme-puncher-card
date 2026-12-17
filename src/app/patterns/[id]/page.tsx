@@ -1,6 +1,6 @@
 import type { Viewport } from "next";
 import { notFound } from "next/navigation";
-import { sanityClient, sanityConfigured } from "@sanity-root/client";
+import { libraryConfigured, sanityClient, sanityConfigured } from "@sanity-root/client";
 import Editor from "@/components/Editor";
 import { isPatternId, parseStoredPattern, type PatternDoc } from "@/lib/pattern";
 
@@ -28,7 +28,7 @@ const PatternPage = async ({ params }: { params: Promise<{ id: string }> }) => {
   const initial = await loadPattern(id);
   if (!initial) notFound();
   // keyed by id: moving from one pattern to another builds a fresh editor rather than reusing the last one's
-  return <Editor key={id} initial={initial} />;
+  return <Editor key={id} initial={initial} library={libraryConfigured} />;
 };
 
 export default PatternPage;

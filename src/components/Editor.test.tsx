@@ -31,6 +31,7 @@ describe("Editor", () => {
     cleanup();
     jest.useRealTimers();
     delete window.DME_SERVER;
+    delete window.DME_LIBRARY;
     delete window.DME_INITIAL;
     delete window.DME_DOC_ID;
   });
@@ -70,7 +71,7 @@ describe("Editor", () => {
       expect(unnamed).toEqual([]);
     });
 
-    it("keeps the library button hidden until the engine finds a server", () => {
+    it("keeps the library button hidden until the engine is told the library is set up", () => {
       const { container } = render(<Editor />);
       expect(container.querySelector("#libBtn")?.hasAttribute("hidden")).toBe(true);
     });
@@ -102,6 +103,28 @@ describe("Editor", () => {
       render(<Editor />);
       startTimers();
       expect(mockMount).toHaveBeenCalledTimes(1);
+    });
+
+    it("tells the engine the library is off unless the server says it is set up", () => {
+      let seen: boolean | undefined;
+      mockMount.mockImplementationOnce(() => {
+        seen = window.DME_LIBRARY;
+        return mockTeardown;
+      });
+      render(<Editor />);
+      startTimers();
+      expect(seen).toBe(false);
+    });
+
+    it("tells the engine the library is on when the server says it is set up", () => {
+      let seen: boolean | undefined;
+      mockMount.mockImplementationOnce(() => {
+        seen = window.DME_LIBRARY;
+        return mockTeardown;
+      });
+      render(<Editor library />);
+      startTimers();
+      expect(seen).toBe(true);
     });
 
     it("hands a loaded pattern to the engine as a copy", () => {

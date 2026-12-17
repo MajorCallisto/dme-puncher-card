@@ -9,6 +9,7 @@ import "@/editor/editor.css";
 declare global {
   interface Window {
     DME_SERVER?: boolean;
+    DME_LIBRARY?: boolean;
     DME_INITIAL?: PatternDoc;
     DME_DOC_ID?: string;
   }
@@ -35,7 +36,8 @@ const PHONE_CONTROLS = cx(
 
 const APP = cx(
   "group/app relative z-[1] grid h-full grid-cols-[76px_minmax(0,1fr)_450px] grid-rows-[76px_1fr]",
-  "desk:[&.focus]:grid-cols-[0_minmax(0,1fr)_0]",
+  // focus mode (hide panels): the card takes the whole window; editor.css hides the header's contents, the tips and the bars
+  "desk:[&.focus]:grid-cols-[0_minmax(0,1fr)_0] desk:[&.focus]:grid-rows-[0_1fr]",
   "tablet:grid-cols-[76px_minmax(0,1fr)_360px]",
   "phone:block phone:h-dvh phone:overflow-hidden",
 );
@@ -198,7 +200,8 @@ const iconProps = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor" }
  * Mounts the editor. The engine is framework-free DOM + Canvas code; React renders the shell once,
  * hands in an initial pattern when one is loaded from Sanity, and then leaves the DOM to the engine.
  */
-const Editor = ({ initial }: { initial?: PatternDoc }) => {
+/** `library`: the server found the pattern library set up (project id and write token), so "Save to library" is offered. */
+const Editor = ({ initial, library = false }: { initial?: PatternDoc; library?: boolean }) => {
   // The effect depends on the pattern's content, not the object: a server re-render that sends the same pattern again
   // must not restart the editor and lose what has been drawn since.
   const initialJson = initial ? JSON.stringify(initial) : "";
@@ -207,7 +210,8 @@ const Editor = ({ initial }: { initial?: PatternDoc }) => {
     // The engine is imported with the page rather than on demand, so it is ready as soon as React is. Starting it from a
     // timer gives hydration and the engine's start-up a task each instead of one long one that would hold up input.
     const timer = window.setTimeout(() => {
-      window.DME_SERVER = true; // turns on email sending, plain downloads and "Save to library"
+      window.DME_SERVER = true; // turns on email sending and plain downloads
+      window.DME_LIBRARY = library; // and "Save to library", when the library is set up
       if (initialJson) window.DME_INITIAL = JSON.parse(initialJson) as PatternDoc;
       else delete window.DME_INITIAL;
       delete window.DME_DOC_ID;
@@ -220,7 +224,7 @@ const Editor = ({ initial }: { initial?: PatternDoc }) => {
       window.clearTimeout(timer);
       teardown?.();
     };
-  }, [initialJson]);
+  }, [initialJson, library]);
 
   return (
     <div className={cx("dme-root touch-manipulation", PHONE_CONTROLS)}>
@@ -244,7 +248,7 @@ const Editor = ({ initial }: { initial?: PatternDoc }) => {
             </svg>
             Share
           </button>
-          <button className={FOCUS_BTN} id="focusBtn" title="Hide panels (F)">
+          <button className={FOCUS_BTN} id="focusBtn" title="Hide panels (F)" aria-label="Hide panels">
             <svg {...iconProps} width="18" height="18" strokeWidth="1.7" strokeLinecap="round">
               <rect x="3" y="5" width="18" height="14" rx="3" />
               <path d="M8 5v14M16 5v14" />
@@ -439,6 +443,9 @@ const Editor = ({ initial }: { initial?: PatternDoc }) => {
                 </svg>
                 Laser card
               </button>
+              {/* Save downloads the pattern as a file and Open reads one back; nothing is stored online (titles set by the engine) */}
+              <button className="btn" id="saveBtn">Save</button>
+              <button className="btn" id="openBtn">Open</button>
               <button className="btn" id="undoBtn">Undo</button>
               <button className="btn" id="flattenBtn" title="Bake vector layers into hand-drawn holes">Flatten</button>
               <button className="btn" id="clearBtn">Clear</button>
@@ -446,6 +453,7 @@ const Editor = ({ initial }: { initial?: PatternDoc }) => {
             </div>
             <p className="note" id="cardNote" />
             <input type="file" id="svgfile" accept=".svg,image/svg+xml" hidden />
+            <input type="file" id="patternfile" accept=".json,application/json" hidden />
           </div>
         </section>
       </div>

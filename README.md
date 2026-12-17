@@ -20,7 +20,7 @@ Everything in the editor works with no keys. Email and the library switch on whe
 | --- | --- |
 | Editor, knit preview, laser SVG, share images, Save / Copy / native share | nothing |
 | **Email it to me** | `RESEND_API_KEY`, `EMAIL_FROM` (a sender on a domain verified with [Resend](https://resend.com)) |
-| **Save to library**, `/patterns`, `/studio` | Sanity project id, dataset, `SANITY_WRITE_TOKEN` |
+| **Save to library**, `/patterns`, `/studio` | Sanity project id, dataset, `SANITY_WRITE_TOKEN` (until both are set there is no Save to library button and `/patterns` says the library isn't set up) |
 
 **Before switching these on in production:**
 
@@ -33,11 +33,41 @@ Everything in the editor works with no keys. Email and the library switch on whe
 
 - **Card rows** (Card panel): 36 to 200 rows. Brother cards need at least 36 rows to loop round the reader. Shortening drops rows from the top; undo restores them.
 - **Factory cards**: the 15 cards that came with the KH260 (No 1 – No 15, 36–60 rows), read hole by hole from a scan of the Brother KH260 factory punch cards (kept locally in `reference/`, which is not in the repository). Loading one sets the row count and replaces the design; undo goes back. Exporting one reproduces the factory card: overlaid on the scan, every hole lines up.
-- **Shapes**: ⌘C / ⌘X / ⌘V copy, cut and paste the selected shape (each paste steps one stitch over and one row down), ⌘D duplicates. The shape clipboard survives reloads. With the marquee tool, ⌘C / ⌘V copy and paste punched holes instead.
+- **Shapes**: Ctrl (⌘ on Mac) + C / X / V copy, cut and paste the selected shape (each paste steps one stitch over and one row down); Ctrl+D duplicates. The shape clipboard survives reloads. With the marquee or lasso, Ctrl+C / Ctrl+V copy and paste punched holes instead.
+- **Marquee and lasso** (M; M again switches): share one rail button. The corner triangle, a long press or a right-click shows both. Drag inside a selection to move it (Esc cancels); arrow keys nudge. Selections wrap round the edges.
+- **Inverted layers**: the half-filled circle on a layer's row (or Invert in its properties) makes the layer clear the holes it covers instead of punching them. Layers work from the bottom of the list up: hand-painted holes first, then each layer in turn, so an inverted layer clears pencil holes and holes from the layers below it, and a layer above it can punch them again. An inverted layer is shown in italics in the list and with a dotted outline on the card.
+- **Anchor points and curves**: see Vector Tools and Shortcuts below.
+
+### Vector Tools and Shortcuts
+
+Three rail buttons hold two tools each, as in Illustrator. Each button shows the tool chosen last; the corner triangle, a long press or a right-click shows both.
+
+| Tool | Key | What it does |
+| --- | --- | --- |
+| Select | V | Selects, moves, scales and rotates whole shapes. |
+| Direct select | A | Shows a shape's anchor points. Drag a point to move it, Shift+click to add points to the selection, or drag a box round them. Selected points show their handles: drag a handle to reshape the curve (a smooth point keeps its two handles in line; Alt+drag, ⌥ on a Mac, moves one on its own). Arrow keys nudge the selected points (Shift moves five rows or stitches) and Delete removes them (a path keeps at least two points). |
+| Pen | P | Click to place a corner point; drag while placing a point to pull out handles and make it smooth. Double-click or Enter closes the path, Shift+Enter leaves it open, Esc cancels. |
+| Convert point | Shift+C | Click a smooth point to make it a corner. Drag from a corner point to pull out smooth handles. Drag a handle to move it on its own. |
+
+**Convert to path** (a button in the properties of a rectangle, ellipse, polygon or star) turns the shape into a path with the same outline: corners for the rectangle, polygon and star, and four smooth points for the ellipse. The layer keeps its name, position, size, rotation, fill, outline, visibility and inverted setting. Editing a shape's points with Direct select or Convert point converts it the same way the first time a point changes, in the same undo step. Type and uploaded SVG layers have no anchor points.
+
+Every edit to points and handles is one undo step per drag (or per run of arrow-key nudges). Curves are cut as true curves: the holes they cover are worked out from the curve itself, so the card, the knit preview, the laser file and the share images all agree. Patterns saved before curves and inverted layers existed open unchanged: their paths stay straight and their layers punch holes as before.
 
 The editor draws the real card from the same spec as the laser file: true 4.5 × 5 mm pitch, round punched holes, feed track, loop holes, punched end rows, indented ends, guide lines through stitches 1, 9 and 17, the row-1 line, start marks, row numbers and a name tab.
 
-**Design / Factory** (bottom of the card area, or press L): Design puts row 1 at the bottom of the pattern for editing. Factory shows the holes exactly where the cut file puts them: as on Brother cards, row 1 sits seven rows above the bottom punched rows and the last seven pattern rows wrap round below it. Pencil and eraser work in both; shapes and the marquee need Design. The line tool's shortcut is now I.
+**Design / Factory** (bottom of the card area, or press L): Design puts row 1 at the bottom of the pattern for editing. Factory shows the holes exactly where the cut file puts them: as on Brother cards, row 1 sits seven rows above the bottom punched rows and the last seven pattern rows wrap round below it. Pencil and eraser work in both; shapes, the marquee and the lasso need Design. The line tool's shortcut is now I.
+
+## Saving your work
+
+Your work is saved as files you download and open:
+
+- **Save** (Output panel, or Ctrl+S, ⌘S on Mac) downloads the pattern as `<title>.punchcard.json`: the card, layers, repeat sides, preview settings and card spec.
+- **Open** (Output panel, or Ctrl+O, ⌘O on Mac), or dropping a file on the card, loads one back. The file is checked in the browser with the same rules as the library; a damaged file, or one from a newer version, is refused and the card is left alone. Undo goes back.
+- The browser also keeps your latest work between visits (this browser only).
+
+Nothing is stored online unless the pattern library is set up (see the table above).
+
+**Hide panels** (the button at the top right, or F): leaves only the card and that button; F, Escape or the button brings everything back. On a phone the same button opens the panels sheet.
 
 ## Phone and tablet
 
@@ -107,7 +137,11 @@ A card is the pattern rows plus two fully punched rows at each end. To join it i
 | `src/app/patterns/` | Library list, and `/patterns/[id]` to reopen a saved pattern in the editor. |
 | `src/lib/api-guard.ts` | Shared checks for the two API routes: same origin, rate limit, capped body size. |
 | `src/lib/pattern.ts` | The stored pattern's shape and limits, validated on save and on load. |
+| `src/lib/pattern-file.ts` | Save and Open: the pattern file format, its checks (built on `pattern.ts`) and the file name. |
 | `src/editor/laser.ts` | Pure helpers for the laser file, used by the engine: number formatting, the card outline and the stroke font for row numbers and the label. |
+| `src/editor/vector.ts` | Pure geometry for vector layers: curved path segments, flattening, SVG path data, the layer transform and its inverse, anchor point edits, Convert to path and the way layers (including inverted ones) combine into holes. |
+| `src/editor/keys.ts` | Shortcut labels for the platform and the single-key tool shortcuts. |
+| `src/editor/selection.ts` | Pure helpers for the marquee and lasso: selection cells and masks, wrapping, moving, flipping, copy and paste, the lasso test and the outline. |
 | `*.test.ts`, `*.test.tsx` | Jest tests, each beside the file it covers. Set up in `jest.config.mjs` and `jest.setup.ts`. |
 | `sanity/` | Sanity client and the `pattern` schema; studio at `/studio` (the Vision query tool loads in development only). |
 | `scripts/check-editor.mjs` | Browser checks: returning to the editor, dialogs and focus, keyboard focus rings, the not-found page and security headers. |
@@ -130,13 +164,17 @@ The tests use Jest with the Next.js preset. They need no keys and no `.env` file
 
 | Area | What the tests check |
 | --- | --- |
-| `src/lib/pattern.ts` | Row counts (36 and 200 accepted, 35 and 201 refused), raster length and characters, title clean-up and length, layer shapes and limits, repeat settings, preview and card spec settings, library ids, and reading stored patterns, including damaged ones. |
+| `src/lib/pattern.ts` | Row counts (36 and 200 accepted, 35 and 201 refused), raster length and characters, title clean-up and length, layer shapes and limits (including inverted layers and curve handles), repeat settings, preview and card spec settings, library ids, and reading stored patterns, including damaged ones. |
 | `src/lib/api-guard.ts` | The same-origin check (matching and foreign origins, a missing `Origin`, proxies, `ALLOWED_ORIGINS`), the rate limit (up to the limit, blocked after, reset after the window, behaviour when full), the size-capped body reader (under, at and over the cap, and a `Content-Length` that does not match the body) and the error replies. |
 | `POST /api/patterns` | Every refusal (501, 403, 415, 400, 413, 429, 404, 502), that a new pattern is always created as a `pattern` with only the known fields, and that an update looks the id up first and changes nothing unless it is an existing pattern. |
 | `POST /api/share/email` | Every refusal (501, 403, 400, 413, 429, 502), the production allowlist, the PNG check on the file's first bytes, and that the message sent to Resend carries the cleaned title, a file name built by the server and the image unchanged. |
 | `/patterns/[id]` | An id that cannot be a library id never reaches Sanity; a missing or unreadable pattern, or Sanity not answering, gives the "not found" page; a readable pattern is handed to the editor. |
 | `src/components/Editor.tsx` | The shell has every element the engine looks up by id, and React starts and stops the engine at the right times. |
 | `src/editor/laser.ts` | Number formatting, the card outline path and the stroke font. |
+| `src/lib/pattern-file.ts` | Save and Open round trip, refused files (not JSON, damaged, newer version, too large), defaults and file names. |
+| `src/editor/keys.ts` | Shortcut labels: Ctrl, Alt, Shift off Apple platforms; ⌘, ⌥, ⇧ on them. The tool keys, including A for Direct select and Shift+C for Convert point. |
+| `src/editor/vector.ts` | Curve segments and flattening, SVG path data, the transform and its inverse, moving points and handles, smooth and corner points, deleting points, Convert to path (including the ellipse's four curves) and combining layers with inverted ones. |
+| `src/editor/selection.ts` | Marquee and lasso cells, hit testing across the edges, moves and flips that wrap round the card, the lasso's cell test, copy and paste with a mask, and the outline of a selection. |
 
 **What is not covered**
 

@@ -182,6 +182,9 @@ describe("isLayer", () => {
     ["a star", { ...layerBase, kind: "star", points: 5, outer: 6, inner: 3 }],
     ["text", { ...layerBase, kind: "text", text: "KNIT", size: 8, font: "Inter", bold: true }],
     ["an imported SVG", { ...layerBase, kind: "svg", paths: ["M0 0L1 1"], viewBox: { x: 0, y: 0, w: 10, h: 10 }, w: 12 }],
+    ["an inverted layer", { ...rect, inverted: true }],
+    ["a layer that is not inverted", { ...rect, inverted: false }],
+    ["a path with Bézier handles", { ...path, points: [{ x: 0, y: 0, out: { x: 0, y: 1 } }, { x: 2, y: 0, in: { x: 2, y: 1 }, out: { x: 2, y: -1 } }] }],
   ])("accepts %s", (_name, layer) => {
     expect(isLayer(layer)).toBe(true);
   });
@@ -205,6 +208,9 @@ describe("isLayer", () => {
     ["a path whose points are not points", { ...path, points: [{ x: 0 }] }],
     ["a path with more than 5,000 points", { ...path, points: Array.from({ length: 5001 }, () => ({ x: 0, y: 0 })) }],
     ["a path with closed as a string", { ...path, closed: "yes" }],
+    ["a path whose handle is not a point", { ...path, points: [{ x: 0, y: 0, out: { x: 1 } }, { x: 1, y: 1 }] }],
+    ["a path whose handle is a number", { ...path, points: [{ x: 0, y: 0, in: 3 }, { x: 1, y: 1 }] }],
+    ["inverted as a string", { ...rect, inverted: "yes" }],
     ["a polygon with two sides", { ...layerBase, kind: "polygon", sides: 2, radius: 5 }],
     ["a polygon with 1,001 sides", { ...layerBase, kind: "polygon", sides: 1001, radius: 5 }],
     ["a star with two points", { ...layerBase, kind: "star", points: 2, outer: 6, inner: 3 }],
