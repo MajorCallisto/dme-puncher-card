@@ -87,3 +87,19 @@ export const sfPath = (s: string, x: number, y: number, cap: number, rot = 0) =>
   }
   return d;
 };
+
+/**
+ * The cut circles for the pattern's holes: one per punched cell of `grid` (row by row from row 1, `cols` cells a row).
+ * `place` gives a cell's centre in mm on the card; `r` is the hole radius in mm. The grid is the composed card (hand-painted
+ * holes, then the layers, inverted layers and Pathfinder compounds), so the file cuts exactly the holes the editor shows.
+ */
+export const holeCircles = (grid: ArrayLike<number>, cols: number, rows: number, place: (c: number, row: number) => [number, number], r: number): string[] => {
+  const out: string[] = [];
+  for (let row = 0; row < rows; row++)
+    for (let c = 0; c < cols; c++) {
+      if (!grid[row * cols + c]) continue;
+      const [x, y] = place(c, row);
+      out.push(`<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}"/>`);
+    }
+  return out;
+};

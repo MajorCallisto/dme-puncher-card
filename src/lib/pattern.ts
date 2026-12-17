@@ -57,9 +57,23 @@ const isPoint = (v: unknown) => isObject(v) && isNum(v.x) && isNum(v.y);
 const isAnchor = (v: unknown) => isPoint(v) && optional((v as Record<string, unknown>).in, isPoint) && optional((v as Record<string, unknown>).out, isPoint);
 const isTransform = (v: unknown) => isObject(v) && isNum(v.x) && isNum(v.y) && isNum(v.scaleX) && isNum(v.scaleY) && isNum(v.rotation);
 
-/** One vector layer exactly as the editor builds it (see `base()` and the tools in src/editor/engine.js). */
-export const isLayer = (v: unknown): boolean => {
+/** Pathfinder modes and nesting depth (see src/editor/pathfinder.ts). */
+const COMPOUND_MODES = ["unite", "minusFront", "intersect", "exclude", "minusBack"];
+const MAX_COMPOUND_DEPTH = 4;
+
+/**
+ * One vector layer exactly as the editor builds it (see `base()` and the tools in src/editor/engine.js). A compound
+ * (Pathfinder) holds other layers and a combine mode; patterns saved before compounds existed have none.
+ */
+export const isLayer = (v: unknown, depth = 0): boolean => {
   if (!isObject(v)) return false;
+  if (v.kind === "compound") {
+    return (
+      depth < MAX_COMPOUND_DEPTH && isText(v.id, 64) && isText(v.name, 200) && isBool(v.visible) && optional(v.inverted, isBool) &&
+      typeof v.mode === "string" && COMPOUND_MODES.includes(v.mode) &&
+      Array.isArray(v.children) && v.children.length >= 1 && v.children.length <= MAX_LAYERS && v.children.every((c) => isLayer(c, depth + 1))
+    );
+  }
   if (!isText(v.id, 64) || !isText(v.name, 200) || !isBool(v.visible) || !isBool(v.fill) || !isBool(v.stroke)) return false;
   if (!isNum(v.strokeWidth) || !isTransform(v.transform)) return false;
   // inverted: the layer clears holes instead of punching them. Missing (every pattern saved before it existed) means normal.
@@ -90,11 +104,28 @@ export const isLayer = (v: unknown): boolean => {
   }
 };
 
-/** A list of layers, every one well formed; null otherwise. */
+/** How many layers there are, counting each compound and everything inside it. */
+export const countLayers = (v: unknown[]): number =>
+  v.reduce<number>((n, l) => n + 1 + (isObject(l) && l.kind === "compound" && Array.isArray(l.children) ? countLayers(l.children) : 0), 0);
+
+/** A list of layers, every one well formed and no more than MAX_LAYERS in all (compounds and their contents included); null otherwise. */
 export const parseLayers = (v: unknown): unknown[] | null => {
   if (v === undefined || v === null) return [];
-  if (!Array.isArray(v) || v.length > MAX_LAYERS || !v.every(isLayer)) return null;
+  if (!Array.isArray(v) || v.length > MAX_LAYERS || !v.every((l) => isLayer(l)) || countLayers(v) > MAX_LAYERS) return null;
   return v;
+};
+
+/** Well-formed layers only, in order, stopping before the total would pass MAX_LAYERS. */
+const keepLayers = (v: unknown[]): unknown[] => {
+  const out: unknown[] = [];
+  let n = 0;
+  for (const l of v) {
+    if (!isLayer(l)) continue;
+    n += countLayers([l]);
+    if (n > MAX_LAYERS) break;
+    out.push(l);
+  }
+  return out;
 };
 
 const HEX = /^#[0-9a-f]{6}$/i;
@@ -161,7 +192,7 @@ export const parseStoredPattern = (id: string, doc: unknown): PatternDoc | null 
     title: cleanTitle(doc.title) ?? "Untitled pattern",
     rows,
     raster: doc.raster,
-    layers: Array.isArray(layers) ? layers.filter(isLayer).slice(0, MAX_LAYERS) : [],
+    layers: Array.isArray(layers) ? keepLayers(layers) : [],
     tiling: parseTiling(doc.tiling) ?? undefined,
     knit: cleanKnit(parseJson(doc.knit)) ?? {},
   };

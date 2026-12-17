@@ -434,3 +434,61 @@ describe("parseStoredPattern", () => {
     expect(out?.id).toBe("abc123");
   });
 });
+
+describe("Pathfinder compounds in saved patterns", () => {
+  const compound = { id: "K1", name: "Compound shape", kind: "compound", visible: true, mode: "minusFront", children: [rect, { ...path, id: "L2" }] };
+
+  it.each([
+    ["a compound", compound],
+    ["an inverted compound", { ...compound, inverted: true }],
+    ["each mode", { ...compound, mode: "unite" }],
+    ["a compound inside a compound", { ...compound, children: [compound, rect] }],
+    ["a compound of one shape", { ...compound, children: [rect] }],
+  ])("accepts %s", (_name, layer) => {
+    expect(isLayer(layer)).toBe(true);
+  });
+
+  it("accepts all five modes", () => {
+    for (const mode of ["unite", "minusFront", "intersect", "exclude", "minusBack"]) expect(isLayer({ ...compound, mode })).toBe(true);
+  });
+
+  it.each([
+    ["an unknown mode", { ...compound, mode: "divide" }],
+    ["no mode", { ...compound, mode: undefined }],
+    ["no children", { ...compound, children: [] }],
+    ["children that are not a list", { ...compound, children: rect }],
+    ["a malformed child", { ...compound, children: [rect, { kind: "rect" }] }],
+    ["visible as a string", { ...compound, visible: "yes" }],
+    ["inverted as a string", { ...compound, inverted: "yes" }],
+    ["compounds nested five deep", [1, 2, 3, 4].reduce((k) => ({ ...compound, children: [k] }), compound as Record<string, unknown>)],
+  ])("refuses %s", (_name, layer) => {
+    expect(isLayer(layer)).toBe(false);
+  });
+
+  it("accepts compounds nested four deep", () => {
+    expect(isLayer([1, 2, 3].reduce((k) => ({ ...compound, children: [k] }), compound as Record<string, unknown>))).toBe(true);
+  });
+
+  it("counts the layers inside compounds towards the limit", () => {
+    const big = { ...compound, children: Array.from({ length: 150 }, () => rect) };
+    expect(parseLayers([big])).toHaveLength(1);
+    expect(parseLayers([big, big])).toBeNull();
+    const stored = parseStoredPattern("abc123", { rows: 60, raster: raster(60), layers: JSON.stringify([big, rect, big]) });
+    expect(stored?.layers).toEqual([big, rect]);
+  });
+
+  it("round-trips a compound through the library", () => {
+    const out = parseStoredPattern("abc123", { rows: 60, raster: raster(60), layers: JSON.stringify([rect, compound]) });
+    expect(out?.layers).toEqual([rect, compound]);
+  });
+
+  it("opens a pattern saved before compounds (and inverted layers) existed unchanged", () => {
+    const old = [
+      { id: "Lx", name: "Diamond", visible: true, fill: false, stroke: true, strokeWidth: 1.2, kind: "polygon", sides: 4, radius: 7, transform: { x: 12, y: 44, scaleX: 1, scaleY: 1, rotation: 0 } },
+      { id: "Ly", name: "Pen path", visible: true, fill: true, stroke: false, strokeWidth: 1, kind: "path", points: [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 2, y: 3 }], closed: true, transform: { x: 3, y: 3, scaleX: 1, scaleY: 1, rotation: 0 } },
+    ];
+    const doc = { title: "Old", rows: 60, raster: raster(60, "1"), layers: JSON.stringify(old) };
+    expect(parseStoredPattern("abc123", doc)?.layers).toEqual(old);
+    expect(parseLayers(old)).toBe(old);
+  });
+});

@@ -1,6 +1,6 @@
 // Browser checks for the editor, run against a server that is already up:
 //
-//   pnpm build && pnpm start -p 3320        (in one terminal)
+//   pnpm build && pnpm start -p 3320        (in one terminal; any free port)
 //   pnpm check:editor http://localhost:3320  (in another)
 //
 // What it covers:
@@ -11,7 +11,10 @@
 //      focus goes back to the button that opened it. Desktop (1440 x 900) and a touch phone (390 x 844).
 //   3. Fields show a focus ring when reached by keyboard.
 //   4. An unknown pattern gives a friendly 404, and the security headers are sent.
-//   5. With --patterns idA,idB (two patterns that exist in the library): each opens with its own title and saves to
+//   5. Several shapes and Pathfinder: Ctrl+A and Escape, Shift+click, the combined box, each Pathfinder mode's hole count,
+//      undo of a mode change and of a group move, Expand and Release, the marquee on the Select tool, and the phone's
+//      Select multiple bar with taps.
+//   6. With --patterns idA,idB (two patterns that exist in the library): each opens with its own title and saves to
 //      its own id, including when going straight from one to the other.
 //
 // Options: --out <dir> saves screenshots; CHROME_PATH points at Chrome or Edge if it is not in the usual place.
@@ -260,7 +263,127 @@ const serverChecks = async () => {
   check("security headers are sent on /", missing.length === 0 && !h.get("x-powered-by"), missing.length ? `missing ${missing.join(", ")}` : h.get("x-powered-by") ? "x-powered-by is still sent" : "");
 };
 
-/* ---------- 5. library patterns (optional) ---------- */
+/* ---------- 5. several shapes and Pathfinder ---------- */
+const holes = (page) => page.evaluate(() => Number(document.getElementById("stHoles").textContent));
+const selectedRows = (page) => page.evaluate(() => document.querySelectorAll("#layerList .layer.sel").length);
+const rows = (page) => page.evaluate(() => [...document.querySelectorAll("#layerList .layer")].map((r) => r.className.replace("layer", "").trim() || "plain"));
+const outlines = (page) => page.evaluate(() => [...document.querySelectorAll("#card .vecline")].map((p) => p.getAttribute("d")).join("|"));
+/** Screen position of a point in card units (x stitches from the left, y rows from the bottom of the pattern). */
+const at = (page, x, y) => page.evaluate((cx, cy) => {
+  const g = document.querySelector("#card .editgrid").getBoundingClientRect(), rows = document.querySelectorAll("#card .editgrid line").length - 26;
+  return { x: g.left + (cx / 24) * g.width, y: g.bottom - (cy / rows) * g.height };
+}, x, y);
+const press = async (page, key, mods = []) => {
+  for (const m of mods) await page.keyboard.down(m);
+  await page.keyboard.press(key);
+  for (const m of [...mods].reverse()) await page.keyboard.up(m);
+};
+const dragOnCard = async (page, from, to) => {
+  const a = await at(page, ...from), b = await at(page, ...to);
+  await page.mouse.move(a.x, a.y);
+  await page.mouse.down();
+  await page.mouse.move(b.x, b.y, { steps: 8 });
+  await page.mouse.up();
+};
+const pf = (page, mode) => page.evaluate((m) => document.querySelector(`[data-pf="${m}"]`).click(), mode);
+
+const pathfinderChecks = async () => {
+  const { page, problems } = await openPage(DESKTOP);
+  await page.goto(`${base}/`, { waitUntil: "networkidle0" });
+  await page.evaluate(() => localStorage.clear());
+  await page.reload({ waitUntil: "networkidle0" });
+  await editorReady(page);
+  await sleep(600);
+  await focus(page, "card");
+  await press(page, "v");
+  await press(page, "a", ["Control"]);
+  const all = await page.evaluate(() => document.querySelectorAll("#layerList .layer").length);
+  check("Ctrl+A selects every shape, and the list shows it", (await selectedRows(page)) === all && all >= 2, `${await selectedRows(page)} of ${all}`);
+  check("several selected: one box round each and the combined box", await page.evaluate(() => document.querySelectorAll("#card .selitem").length) === all);
+  await press(page, "Escape");
+  check("Escape deselects", (await selectedRows(page)) === 0);
+
+  // a clean card with two overlapping squares: 6 x 6 cells each, overlapping by 3 x 3
+  await page.evaluate(() => document.getElementById("clearBtn").click());
+  await press(page, "r");
+  await dragOnCard(page, [2, 40], [8, 46]);
+  await press(page, "r");
+  await dragOnCard(page, [5, 43], [11, 49]);
+  check("two squares punch 63 holes", (await holes(page)) === 63, String(await holes(page)));
+  const disabled = await page.evaluate(() => document.querySelector('[data-pf="unite"]').disabled);
+  const shiftAt = await at(page, 3, 41);
+  await page.keyboard.down("Shift");
+  await page.mouse.click(shiftAt.x, shiftAt.y);
+  await page.keyboard.up("Shift");
+  check("Shift+click adds a shape; Pathfinder is off for one shape and on for two", disabled && (await selectedRows(page)) === 2 && !(await page.evaluate(() => document.querySelector('[data-pf="unite"]').disabled)));
+  const want = { intersect: 9, minusFront: 27, exclude: 54, unite: 63, minusBack: 27 };
+  const got = {};
+  for (const mode of Object.keys(want)) {
+    await pf(page, mode);
+    got[mode] = await holes(page);
+  }
+  check("each Pathfinder mode punches the holes it should", Object.keys(want).every((m) => want[m] === got[m]), JSON.stringify(got));
+  const listed = await rows(page);
+  check("the list shows the compound with its two shapes indented", listed.length === 2 + 1 && listed[0].includes("cmp") && listed.filter((r) => r.includes("child")).length === 2, listed.join(", "));
+  await press(page, "z", ["Control"]);
+  check("undo puts back the previous mode (Unite)", (await holes(page)) === 63, String(await holes(page)));
+
+  // group move by dragging, then one undo
+  const before = await outlines(page);
+  await dragOnCard(page, [6, 44], [9, 44]);
+  const moved = await outlines(page);
+  await press(page, "z", ["Control"]);
+  check("dragging the compound moves its shapes, and one undo puts them back", moved !== before && (await outlines(page)) === before);
+  // arrow keys: a run of nudges is one undo step
+  await page.evaluate(() => document.querySelector('#layerList .layer.cmp .nm').click());
+  await focus(page, "card");
+  await press(page, "ArrowRight");
+  await press(page, "ArrowRight", ["Shift"]);
+  const nudged = await outlines(page);
+  await press(page, "z", ["Control"]);
+  check("arrow keys move the selection, and one undo takes back the run", nudged !== before && (await outlines(page)) === before);
+
+  await page.evaluate(() => document.querySelector('#layerList .layer.cmp .nm').click());
+  await page.evaluate(() => document.getElementById("pfExpand").click());
+  const expanded = await rows(page);
+  check("Expand bakes the compound into one path with the same holes", expanded.length === 1 && !expanded[0].includes("cmp") && (await holes(page)) === 63, expanded.join(", "));
+  await press(page, "z", ["Control"]);
+  await page.evaluate(() => document.querySelector('#layerList .layer.cmp .nm').click());
+  await page.evaluate(() => document.getElementById("pfRelease").click());
+  check("Release puts the two shapes back as layers", (await rows(page)).length === 2 && (await selectedRows(page)) === 2 && (await holes(page)) === 63);
+  await press(page, "Escape");
+  await press(page, "v");
+  await dragOnCard(page, [13, 39], [6, 47]);
+  check("a marquee on the Select tool selects every shape it touches", (await selectedRows(page)) === 2, String(await selectedRows(page)));
+  await press(page, "Delete");
+  check("Delete removes the selected shapes in one step, and undo brings them back", (await holes(page)) === 0 && (await press(page, "z", ["Control"]), await holes(page)) === 63);
+  await shot(page, "pathfinder-desktop");
+  check("pathfinder: nothing reported by the browser", problems.length === 0, problems.join(" | "));
+  await page.close();
+
+  // phone: Select multiple, then taps
+  const phone = await openPage(PHONE);
+  await phone.page.goto(`${base}/`, { waitUntil: "networkidle0" });
+  await phone.page.evaluate(() => localStorage.clear());
+  await phone.page.reload({ waitUntil: "networkidle0" });
+  await editorReady(phone.page);
+  await sleep(800);
+  await phone.page.evaluate(() => document.querySelector('.tool[data-tool="select"]').click());
+  const bar = await phone.page.evaluate(() => document.getElementById("selbar").classList.contains("on"));
+  await phone.page.evaluate(() => document.querySelector('[data-selbar="multi"]').click());
+  for (const [x, y] of [[12, 24.5], [1, 30]]) {
+    const p = await at(phone.page, x, y);
+    await phone.page.touchscreen.tap(p.x, p.y);
+    await sleep(150);
+  }
+  const count = await phone.page.evaluate(() => document.getElementById("selbar").querySelector("[data-selcount]").textContent);
+  check("phone: the Select multiple bar shows, and each tap adds a shape", bar && count === "2 selected", `bar ${bar}, ${count}`);
+  await shot(phone.page, "pathfinder-phone");
+  check("phone pathfinder: nothing reported by the browser", phone.problems.length === 0, phone.problems.join(" | "));
+  await phone.page.close();
+};
+
+/* ---------- 6. library patterns (optional) ---------- */
 const patterns = async ([a, b]) => {
   const { page, problems } = await openPage(DESKTOP);
   const saves = [];
@@ -301,6 +424,7 @@ try {
   await dialogs(DESKTOP, "desktop");
   await dialogs(PHONE, "phone");
   await focusRings();
+  await pathfinderChecks();
   await serverChecks();
   if (patternIds.length >= 2) await patterns(patternIds);
 } catch (err) {

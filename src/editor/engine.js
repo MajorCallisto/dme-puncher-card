@@ -3,11 +3,13 @@
 // It is plain DOM + Canvas code: mountEditor() wires it to the markup rendered by src/components/Editor.tsx.
 // Layout and breakpoints are Tailwind classes; the few class strings built here are scanned by Tailwind too.
 /* eslint-disable */
-import { esc, fmt, outlinePath, sfPath, sfWidth } from "./laser";
-import { isApple, keyLabel, toolForKey, toolKeyLabel } from "./keys";
+import { esc, fmt, holeCircles, outlinePath, sfPath, sfWidth } from "./laser";
+import { COMMAND_KEYS, commandForKey, isApple, keyLabel, toolForKey, toolKeyLabel } from "./keys";
 import { CONVERTIBLE, clonePoints, composeGrid, flattenPath, isSmooth, layerRuns, makeCorner, makeSmooth, moveAnchor, moveHandle, pathD, removeAnchors, segments, shapeAnchors, untf } from "./vector";
 import { MAX_FILE_BYTES, parsePatternFile, patternFileName, serialisePattern } from "../lib/pattern-file";
 import { copySel, flipCells, lassoSel, moveCells, pasteClip, selCells, selHit, selOutline, selRect, shiftSel } from "./selection";
+import { MODES, MODE_HINTS, MODE_LABELS, cloneNode, combineGrids, expandBlocker, expandCompound, findNode, isCompound, leaves, makeCompound, normaliseSelection, releaseCompound, shiftNode } from "./pathfinder";
+import { boxFrom, canScaleFreely, polyTouchesBox, rangeIds, reorder, rotateTransform, scaleTransform, toEdge, toggleId, unionBoxes, unionIds } from "./multiselect";
 /* Mounting. One editor is live at a time. mountEditor() wires the engine to the shell that is in the document and returns
    a teardown, which removes every listener, timer and animation frame the engine added, puts the shell back to the state
    React rendered it in, and clears the window globals. Mounting twice on the same shell returns the same teardown; mounting
@@ -54,10 +56,21 @@ const get=(g,c,r)=>(c<0||r<0||c>=COLS||r>=ROWS)?0:g[r*COLS+c];
 
 /* ============ state ============ */
 const S={
-  tool:"pencil", raster:newGrid(), layers:[], sel:null, tiling:{left:true,right:true,top:true,bottom:true},
+  tool:"pencil", raster:newGrid(), layers:[], sels:[], tiling:{left:true,right:true,top:true,bottom:true},
   fill:true, stroke:false, sw:1, pen:[], composite:newGrid(), history:[],
   knit:{needles:114,rows:90,main:"#fdfbf5",contrast:"#00a9ef",repeats:false}, title:"Untitled pattern"
 };
+/* Selection. S.sels holds the selected layer ids (top-level layers, compounds, or layers inside a compound picked from the
+   list). S.sel is the one selected plain layer when exactly one is selected, else null: the single-shape code (properties,
+   anchor points, the scale and rotate handles of one shape) reads it, and setting it selects just that layer. Group
+   operations (several layers, or a compound) go through selNodes(). S.selAnchor is the row a Shift+click range starts from. */
+S.selAnchor=null;S.collapsed=new Set();S.multiTap=false;
+const byId=id=>findNode(S.layers,id)?.node;
+Object.defineProperty(S,"sel",{get(){if(S.sels.length!==1)return null;const n=byId(S.sels[0]);return n&&!isCompound(n)?n.id:null},set(v){S.sels=v?[v]:[];S.selAnchor=v||null}});
+const hasSel=()=>S.sels.length>0;
+const isSelected=id=>S.sels.includes(id);
+/* The selected layers for a group operation: existing, in stack order, nothing counted twice (see normaliseSelection). */
+const selNodes=()=>normaliseSelection(S.layers,S.sels).map(byId).filter(Boolean);
 let uidN=0; const uid=()=>"L"+Date.now().toString(36)+(uidN++).toString(36);
 const rad=d=>d*Math.PI/180;
 const base=(name,o={})=>({id:uid(),name,visible:true,fill:S.fill,stroke:S.stroke,strokeWidth:S.sw,transform:{x:0,y:0,scaleX:1,scaleY:1,rotation:0},...o});
@@ -73,7 +86,7 @@ function outline(l){
     case"svg":{const h=l.viewBox.h/l.viewBox.w*l.w;return[[{x:0,y:0},{x:l.w,y:0},{x:l.w,y:h},{x:0,y:h}]]}
   }
 }
-function bounds(l){let a=Infinity,b=Infinity,c=-Infinity,d=-Infinity;for(const poly of outline(l))for(const p of poly){const q=tf(l.transform,p);a=Math.min(a,q.x);b=Math.min(b,q.y);c=Math.max(c,q.x);d=Math.max(d,q.y)}return isFinite(a)?{x:a,y:b,w:c-a,h:d-b}:{x:0,y:0,w:0,h:0}}
+function bounds(l){if(isCompound(l))return unionBoxes(leaves([l]).map(bounds))||{x:0,y:0,w:0,h:0};let a=Infinity,b=Infinity,c=-Infinity,d=-Infinity;for(const poly of outline(l))for(const p of poly){const q=tf(l.transform,p);a=Math.min(a,q.x);b=Math.min(b,q.y);c=Math.max(c,q.x);d=Math.max(d,q.y)}return isFinite(a)?{x:a,y:b,w:c-a,h:d-b}:{x:0,y:0,w:0,h:0}}
 
 /* ============ rasterizer ============ */
 const RS=12; const rc=document.createElement("canvas"); rc.width=COLS*RS; rc.height=ROWS*RS; const rctx=rc.getContext("2d",{willReadFrequently:true});
@@ -101,8 +114,32 @@ function drawLayer(ctx,l){
     case"svg":{const sc=l.w/l.viewBox.w,h=l.viewBox.h*sc;ctx.save();ctx.translate(0,h);ctx.scale(sc,-sc);ctx.translate(-l.viewBox.x,-l.viewBox.y);ctx.lineWidth=l.strokeWidth/sc;for(const d of l.paths){const p=new Path2D(d);if(l.fill)ctx.fill(p,"nonzero");if(l.stroke)ctx.stroke(p)}ctx.restore();return}
   }
 }
-/* The cells a set of layers covers: drawn together at RS px per cell, a cell is covered when its centre is. */
+/* The cells a set of layers covers: drawn together at RS px per cell, a cell is covered when its centre is. A Pathfinder
+   compound in the run is worked out on its own (compoundCells) and added in. */
 function rasterRun(layers){
+  const plain=layers.filter(l=>!isCompound(l)),g=plain.length?drawRun(plain):newGrid();
+  for(const l of layers)if(isCompound(l)){const c=compoundCells(l);for(let i=0;i<g.length;i++)if(c[i])g[i]=1}
+  return g}
+const tileOffsets=()=>{const dxs=[0];if(S.tiling.left)dxs.push(COLS);if(S.tiling.right)dxs.push(-COLS);
+  const dys=[0];if(S.tiling.bottom)dys.push(ROWS);if(S.tiling.top)dys.push(-ROWS);return dxs.flatMap(dx=>dys.map(dy=>[dx,dy]))};
+/* A compound's cells: for each repeat copy (tiling), its children's cells combined by its mode (./pathfinder.ts), and the
+   copies added together. Combining per copy keeps a copy of one child from cutting into the next repeat of another, so the
+   card shows exactly the repeated result shape, the same as its Expanded outline would give. */
+function compoundCells(c){const g=newGrid();for(const[dx,dy]of tileOffsets()){const v=nodeCells(c,dx,dy);for(let i=0;i<g.length;i++)if(v[i])g[i]=1}return g}
+function nodeCells(n,dx,dy){if(!isCompound(n))return leafCells(n,dx,dy);return combineGrids(n.mode,n.children.filter(k=>k.visible).map(k=>nodeCells(k,dx,dy)),COLS*ROWS)}
+/* One plain layer, shifted by (dx, dy) cells, drawn and read back over its own box only, so a compound costs little more
+   than its children's size. Type and uploaded SVG are read over the whole card (their boxes are estimates). */
+function leafCells(l,dx,dy){const g=newGrid(),ctx=rctx;let c0=0,c1=COLS,r0=0,r1=ROWS;
+  if(l.kind!=="text"&&l.kind!=="svg"){const b=bounds(l),t=l.transform,pad=1+(l.stroke||l.kind==="path"?Math.max(l.strokeWidth,.5)*Math.max(Math.abs(t.scaleX),Math.abs(t.scaleY),1):0);
+    c0=Math.max(0,Math.floor(b.x+dx-pad));c1=Math.min(COLS,Math.ceil(b.x+b.w+dx+pad));r0=Math.max(0,Math.floor(b.y+dy-pad));r1=Math.min(ROWS,Math.ceil(b.y+b.h+dy+pad))}
+  if(c0>=c1||r0>=r1)return g;
+  const px=c0*RS,py=(ROWS-r1)*RS,pw=(c1-c0)*RS,ph=(r1-r0)*RS;
+  ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(px,py,pw,ph);ctx.fillStyle="#000";ctx.strokeStyle="#000";ctx.lineJoin="round";ctx.lineCap="round";
+  ctx.save();ctx.setTransform(RS,0,0,-RS,0,ROWS*RS);ctx.translate(l.transform.x+dx,l.transform.y+dy);ctx.rotate(rad(l.transform.rotation));ctx.scale(l.transform.scaleX,l.transform.scaleY);drawLayer(ctx,l);ctx.restore();
+  const img=ctx.getImageData(px,py,pw,ph).data;
+  for(let r=r0;r<r1;r++)for(let c=c0;c<c1;c++){const x=(c-c0)*RS+RS/2|0,y=(ROWS-1-r)*RS+RS/2-py|0;g[r*COLS+c]=img[(y*pw+x)*4+3]>127?1:0}
+  return g}
+function drawRun(layers){
   const g=newGrid(); const ctx=rctx; ctx.setTransform(1,0,0,1,0,0); ctx.clearRect(0,0,rc.width,rc.height);
   ctx.fillStyle="#000";ctx.strokeStyle="#000";ctx.lineJoin="round";ctx.lineCap="round";
   const dxs=[0];if(S.tiling.left)dxs.push(COLS);if(S.tiling.right)dxs.push(-COLS);
@@ -194,20 +231,28 @@ const render=()=>{
   gVec.innerHTML="";gUI.innerHTML="";const tabT=document.getElementById("tabText");if(tabT)tabT.textContent=(S.title||"").slice(0,22);
   if(!S.factory){
   // outlines: paths with their real curves; inverted layers get their own (dotted) line so they read as "clears holes"
-  for(const l of S.layers){if(!l.visible)continue;const cls="vecline"+(l.inverted?" inv":"")+(l.id===S.sel?" sel":"");
-    if(l.kind==="path"){if(l.points.length)gVec.append(el("path",{d:pathD(l.points,l.closed,p=>tf(l.transform,p)),class:cls}));continue}
-    for(const poly of outline(l)){const pts=poly.map(p=>tf(l.transform,p));const d=pts.map((p,i)=>(i?"L":"M")+p.x+","+p.y).join(" ")+"Z";gVec.append(el("path",{d,class:cls}))}}
+  // the shapes inside a Pathfinder compound are drawn as fainter outlines (class cmp): the holes show the combined result
+  const vecOut=(l,inv,sel,cmp)=>{if(!l.visible)return;
+    if(isCompound(l)){for(const k of l.children)vecOut(k,inv,sel||isSelected(k.id),true);return}
+    const cls="vecline"+(inv||l.inverted?" inv":"")+(sel||isSelected(l.id)?" sel":"")+(cmp?" cmp":"");
+    if(l.kind==="path"){if(l.points.length)gVec.append(el("path",{d:pathD(l.points,l.closed,p=>tf(l.transform,p)),class:cls}));return}
+    for(const poly of outline(l)){const pts=poly.map(p=>tf(l.transform,p));const d=pts.map((p,i)=>(i?"L":"M")+p.x+","+p.y).join(" ")+"Z";gVec.append(el("path",{d,class:cls}))}};
+  for(const l of S.layers)vecOut(l,!!(isCompound(l)&&l.inverted),isSelected(l.id),false);
   gUI.innerHTML="";
-  const sel=S.layers.find(l=>l.id===S.sel);
+  const sel=byId(S.sel);
   if(S.anchorLayer!==S.sel){S.anchors=[];S.anchorLayer=S.sel} // anchor selections belong to one layer
   if(sel&&isAnchorTool(S.tool))drawAnchors(sel);
-  else if(sel){const b=bounds(sel);gUI.append(el("rect",{x:b.x,y:b.y,width:b.w,height:b.h,fill:"none",stroke:"#ffa300","stroke-width":1.2,"vector-effect":"non-scaling-stroke","stroke-dasharray":"3 3"}));
+  else if(hasSel()&&!isAnchorTool(S.tool)){const b=selBox();
+    // several layers (or a compound): a thin box round each, and the combined box with the same handles a single shape has
+    if(!sel)for(const n of selNodes()){const q=bounds(n);gUI.append(el("rect",{x:q.x,y:q.y,width:q.w,height:q.h,class:"selitem"}))}
+    if(b){gUI.append(el("rect",{x:b.x,y:b.y,width:b.w,height:b.h,fill:"none",stroke:"#ffa300","stroke-width":1.2,"vector-effect":"non-scaling-stroke","stroke-dasharray":"3 3"}));
     gUI.append(el("rect",{x:b.x+b.w-.4,y:b.y+b.h-.4,width:.8,height:.8,class:"handle"}));
     gUI.append(el("line",{x1:b.x+b.w/2,y1:b.y+b.h,x2:b.x+b.w/2,y2:b.y+b.h+2,stroke:"#ffa300","stroke-width":1.2,"vector-effect":"non-scaling-stroke"}));
-    gUI.append(el("circle",{cx:b.x+b.w/2,cy:b.y+b.h+2,r:.45,class:"handle"}))}
+    gUI.append(el("circle",{cx:b.x+b.w/2,cy:b.y+b.h+2,r:.45,class:"handle"}))}}
   document.getElementById("marqbar").classList.toggle("on",!!S.marq&&isSelTool(S.tool));
   drawSel();
   if(drag&&drag.kind==="lasso"&&drag.pts.length>1)gUI.append(el("polyline",{points:drag.pts.map(p=>p.x+","+p.y).join(" "),class:"lasso"}));
+  if(drag&&drag.kind==="smarq"&&drag.moved){const r=boxFrom(drag.start,drag.last);gUI.append(el("rect",{x:r.x,y:r.y,width:r.w,height:r.h,class:"lasso"}))}
   if(drag&&drag.kind==="amarq"){const a=drag.start,b=drag.last;gUI.append(el("rect",{x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),width:Math.abs(b.x-a.x),height:Math.abs(b.y-a.y),class:"lasso"}))}
   }
   // the pen's path so far, with its curves, and a rubber band to the pointer (unless a point is being dragged smooth)
@@ -218,7 +263,7 @@ const render=()=>{
   // stats, layers, knit
   let n=0;for(let i=0;i<S.composite.length;i++)n+=S.composite[i];
   document.getElementById("stHoles").textContent=n;document.getElementById("stLayers").textContent=S.layers.length;
-  renderLayers();if(!drag&&!S.booting)drawKnitNow();a11yRender();syncPenbar();
+  renderLayers();if(!drag&&!S.booting)drawKnitNow();a11yRender();syncPenbar();syncSelbar();
 };
 function ripple(c,r){const g=el("circle",{cx:c+.5,cy:dispRow(r)+.5,r:.5,class:"ring"});gRings.append(g);setTimeout(()=>g.remove(),700)}
 
@@ -259,7 +304,60 @@ document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>marqOp(b.dataset.
 const toCard=e=>{const rect=card.getBoundingClientRect();const px=(e.clientX-rect.left)*(W/rect.width),py=(e.clientY-rect.top)*(H/rect.height);const o=groupOrigin();return{x:(px-o.x)/CX(),y:(o.y-py)/CY()}};
 const snap=p=>({x:Math.round(p.x*2)/2,y:Math.round(p.y*2)/2});
 const overSel=p=>{const cx=Math.floor(p.x),cy=Math.floor(p.y);return !!S.marq&&cx>=0&&cy>=0&&cx<COLS&&cy<ROWS&&selHit(S.marq,cx,cy,COLS,ROWS)};
-const hit=p=>{for(let i=S.layers.length-1;i>=0;i--){const b=bounds(S.layers[i]);if(p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h)return S.layers[i]}};
+const inB=(p,b)=>p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h;
+const hit=p=>{for(let i=S.layers.length-1;i>=0;i--){const b=bounds(S.layers[i]);if(inB(p,b))return S.layers[i]}};
+/* Direct select reaches inside compounds: the topmost plain layer under the point. */
+const leafAt=(n,p)=>{if(!isCompound(n))return n;for(let i=n.children.length-1;i>=0;i--){const k=n.children[i];if(k.visible&&inB(p,bounds(k)))return leafAt(k,p)}return null};
+const hitLeaf=p=>{const h=hit(p);return h?leafAt(h,p):undefined};
+/* ============ several shapes at once ============ */
+/* The combined box of the selection, and whether a point is on one of the selected layers (so a drag there moves them all,
+   including a layer picked inside a compound from the list). */
+const selBox=()=>unionBoxes(selNodes().map(bounds));
+const overSelLayer=p=>selNodes().some(n=>inB(p,bounds(n)));
+/* The plain layers a group operation transforms, with their transforms as they were when it started. */
+const snapLeaves=()=>leaves(selNodes()).map(l=>({l,t0:{...l.transform}}));
+/* The marquee on the select tool: every visible top-level layer whose outline touches the box (./multiselect.ts). */
+const leafPolys=l=>l.kind==="path"?[flattenPath(l.points,l.closed).map(p=>tf(l.transform,p))]:outline(l).map(poly=>poly.map(p=>tf(l.transform,p)));
+const touchesBox=(n,r)=>n.visible&&leaves([n]).some(l=>l.visible&&polyTouchesBox(leafPolys(l),l.kind!=="path"||!!l.closed,r));
+const selectedSay=()=>{const n=selNodes().length;a11ySay(n?`${n} shape${n===1?"":"s"} selected`:"Deselected")};
+function setSel(ids,anchor){S.sels=normaliseSelection(S.layers,ids);if(anchor!==undefined)S.selAnchor=anchor;render()}
+function selectAll(){if(isSelTool(S.tool)){S.marq={x0:0,y0:0,x1:COLS,y1:ROWS};render();a11ySay("Whole card selected");return}
+  if(!S.layers.length)return;if(S.factory)setLayout(false);if(!["select","direct"].includes(S.tool))setTool("select");setSel(S.layers.map(l=>l.id),null);selectedSay()}
+function clearSel(){if(!hasSel())return;S.sels=[];S.selAnchor=null;S.anchors=[];render();a11ySay("Deselected")}
+/* Moving the whole selection by dx, dy (arrow keys): a run of nudges is one undo step, as for the marquee and anchors. */
+function nudgeSel(dx,dy){const ns=selNodes();if(!ns.length)return;
+  if(!nudgeHist||S.history[S.history.length-1]!==nudgeHist){pushHistory();nudgeHist=S.history[S.history.length-1]}
+  for(const n of ns)shiftNode(n,dx,dy);compose()}
+function removeSel(){const ns=selNodes();if(!ns.length)return;pushHistory();for(const n of ns){const f=findNode(S.layers,n.id);if(f)f.list.splice(f.index,1)}
+  pruneEmpty();S.sels=[];compose();a11ySay(ns.length===1?`${ns[0].name} deleted`:`${ns.length} shapes deleted`)}
+/* A compound left with nothing in it goes too. */
+const pruneEmpty=()=>{const walk=list=>{for(let i=list.length-1;i>=0;i--){const n=list[i];if(isCompound(n)){walk(n.children);if(!n.children.length)list.splice(i,1)}}};walk(S.layers)};
+function duplicateSel(){const ns=selNodes();if(!ns.length)return;pushHistory();const made=[];
+  for(const n of [...ns].reverse()){const f=findNode(S.layers,n.id),c=cloneNode(n,uid);c.name=n.name+" copy";shiftNode(c,1,-1);f.list.splice(f.index+1,0,c);made.push(c.id)}
+  S.sels=made.reverse();setTool("select");compose();a11ySay(made.length===1?"Duplicated":`${made.length} shapes duplicated`)}
+/* Up or down the stack (one step, or to the front or back), each layer within its own list: the top of the card or its compound. */
+function restack(dir,edge){const ns=selNodes();if(!ns.length)return;pushHistory();const before=JSON.stringify(S.layers);
+  const lists=new Map();for(const n of ns){const f=findNode(S.layers,n.id);if(!lists.has(f.list))lists.set(f.list,[]);lists.get(f.list).push(n.id)}
+  for(const[list,ids]of lists){const next=edge?toEdge(list,ids,dir):reorder(list,ids,dir);list.splice(0,list.length,...next)}
+  if(JSON.stringify(S.layers)===before){S.history.pop();a11ySay(dir>0?"Already at the front":"Already at the back");return}
+  compose();a11ySay(edge?(dir>0?"Brought to the front":"Sent to the back"):(dir>0?"Brought forward":"Sent backward"))}
+/* Invert for several layers at once: on for all unless every one is already inverted. Inside a compound it is the compound's. */
+function invertSel(){const ns=selNodes().filter(n=>!findNode(S.layers,n.id).parent);if(!ns.length){toast("Invert belongs to the compound");return}
+  pushHistory();const on=!ns.every(n=>n.inverted);for(const n of ns){if(on)n.inverted=true;else delete n.inverted}compose();a11ySay(on?"Inverted, clears holes":"Normal, punches holes")}
+/* Pathfinder: a mode button makes the selected layers a compound; with one compound selected it changes that compound's mode. */
+function pathfinder(mode){const ns=selNodes();
+  if(ns.length===1&&isCompound(ns[0])){if(ns[0].mode===mode)return;pushHistory();ns[0].mode=mode;compose();a11ySay(`${ns[0].name}: ${MODE_LABELS[mode]}`);return}
+  if(ns.length<2){toast("Select two or more shapes");return}
+  pushHistory();const res=makeCompound(S.layers,ns.map(n=>n.id),mode,uid());
+  if(!res.ok){S.history.pop();toast(res.error);return}
+  S.sels=[res.compound.id];S.collapsed.delete(res.compound.id);if(S.tool!=="select")setTool("select");compose();a11ySay(`${MODE_LABELS[mode]}: compound of ${res.compound.children.length} shapes`)}
+function releaseSel(){const cs=selNodes().filter(isCompound);if(!cs.length)return;pushHistory();const ids=[];
+  for(const c of cs){const kids=releaseCompound(S.layers,c.id);if(kids)ids.push(...kids.map(k=>k.id))}
+  S.sels=ids;compose();a11ySay(`Released ${ids.length} shapes`)}
+function expandSel(){const cs=selNodes().filter(isCompound);if(cs.length!==1)return;const c=cs[0],why=expandBlocker(c);if(why){toast(why);return}
+  let out=null;try{out=expandCompound(c,uid,{strokeWidth:c.children[0]?.strokeWidth??1})}catch{toast("Couldn’t expand that shape");return}
+  if(!out){toast("Nothing to expand: the result is empty");return}
+  pushHistory();const f=findNode(S.layers,c.id);f.list.splice(f.index,1,out);S.sels=[out.id];compose();toast("Expanded");a11ySay(`${c.name} expanded into ${isCompound(out)?out.children.length+" paths":"a path"}`)}
 /* ============ anchor points: Direct Selection (A) and Convert Anchor Point (Shift+C) ============ */
 /* Path points live in the layer's own space; the pointer is in card space, so it goes through untf() on the way in and
    tf() on the way out. S.anchors holds the selected point indexes of the selected layer. A rectangle, ellipse, polygon or
@@ -270,7 +368,7 @@ const anchorsOf=l=>l.kind==="path"?l.points:CONVERTIBLE.includes(l.kind)?shapeAn
 /* Turns a shape into a path in place: same id, name, transform, fill, outline, visibility and inverted state. */
 const asPath=l=>{if(l.kind==="path"||!CONVERTIBLE.includes(l.kind))return l;const sp=shapeAnchors(l);
   for(const k of["w","h","rx","ry","sides","radius","points","outer","inner"])delete l[k];l.kind="path";l.points=sp.points;l.closed=sp.closed;toast("Converted to a path");return l};
-function convertToPath(id){const l=S.layers.find(x=>x.id===id);if(!l||!CONVERTIBLE.includes(l.kind))return;pushHistory();asPath(l);compose();a11ySay(`${l.name} is now a path`)}
+function convertToPath(id){const l=byId(id);if(!l||!CONVERTIBLE.includes(l.kind))return;pushHistory();asPath(l);compose();a11ySay(`${l.name} is now a path`)}
 const showHandles=i=>S.tool==="convert"||S.anchors.includes(i);
 /* The selected anchor or handle under the pointer: {i, h} with h "in", "out" or null for the anchor itself. */
 const anchorHit=(l,p)=>{const pts=anchorsOf(l);if(!pts)return null;const T=q=>tf(l.transform,q),near=q=>Math.hypot(q.x-p.x,q.y-p.y)<.5;
@@ -282,10 +380,10 @@ function drawAnchors(l){const pts=anchorsOf(l);if(!pts)return;const T=q=>tf(l.tr
   pts.forEach((a,i)=>{const A=T(a);gUI.append(el("rect",{x:A.x-.22,y:A.y-.2,width:.44,height:.4,class:"anchor"+(S.anchors.includes(i)?" on":"")}))})}
 /* A pointer delta (card space) as a delta in the layer's space. */
 const localDelta=(l,dx,dy)=>{const a=untf(l.transform,{x:0,y:0}),b=untf(l.transform,{x:dx,y:dy});return{x:b.x-a.x,y:b.y-a.y}};
-function nudgeAnchors(dx,dy){const l=S.layers.find(x=>x.id===S.sel);if(!l||!anchorsOf(l))return;
+function nudgeAnchors(dx,dy){const l=byId(S.sel);if(!l||!anchorsOf(l))return;
   if(!nudgeHist||S.history[S.history.length-1]!==nudgeHist){pushHistory();nudgeHist=S.history[S.history.length-1]}
   asPath(l);const d=localDelta(l,dx,dy);l.points=l.points.map((q,i)=>S.anchors.includes(i)?moveAnchor(q,d.x,d.y):q);compose()}
-function deleteAnchors(){const l=S.layers.find(x=>x.id===S.sel);const pts=l&&anchorsOf(l);if(!pts)return;
+function deleteAnchors(){const l=byId(S.sel);const pts=l&&anchorsOf(l);if(!pts)return;
   const keep=removeAnchors(pts,S.anchors);if(!keep){toast("A path needs at least two points");return}
   const n=S.anchors.length;pushHistory();asPath(l);l.points=keep;S.anchors=[];compose();a11ySay(n===1?"Point deleted":`${n} points deleted`)}
 function paint(c,d,v){if(c<0||d<0||c>=COLS||d>=ROWS)return;const r=logRow(d);const i=r*COLS+c;if(S.raster[i]===v)return;S.raster[i]=v;if(v)ripple(c,r)}
@@ -300,9 +398,9 @@ card.addEventListener("pointerdown",e=>{
     S.marq={x0:Math.max(0,Math.min(COLS,cx)),y0:Math.max(0,Math.min(ROWS,cy)),x1:Math.max(0,Math.min(COLS,cx)),y1:Math.max(0,Math.min(ROWS,cy))};drag={kind:"marq"};render();return}
   // pen: a click places a corner point; dragging before letting go pulls out handles and makes it smooth
   if(S.tool==="pen"){if(e.detail===2){penFinish(true);return}S.pen.push(snap(p));drag={kind:"pen"};render();return}
-  if(isAnchorTool(S.tool)){let l=S.layers.find(x=>x.id===S.sel),ah=l&&anchorHit(l,p);
+  if(isAnchorTool(S.tool)){let l=byId(S.sel),ah=l&&anchorHit(l,p);
     // a click on another layer selects it (and may land on one of its points straight away)
-    if(!ah){const h=hit(p);if(h&&h.id!==S.sel){S.sel=h.id;S.anchors=[];S.anchorLayer=h.id;l=h;ah=anchorHit(h,p);if(!anchorsOf(h))toast("Type and SVG layers have no anchor points")}}
+    if(!ah){const h=hitLeaf(p);if(h&&h.id!==S.sel){S.sel=h.id;S.anchors=[];S.anchorLayer=h.id;l=h;ah=anchorHit(h,p);if(!anchorsOf(h))toast("Type and SVG layers have no anchor points")}}
     if(ah){pushHistory();const hist=S.history[S.history.length-1];
       // a handle: a smooth point keeps its handles in line unless Alt is held (or the convert tool is in use)
       if(ah.h){drag={kind:"handle",id:l.id,i:ah.i,h:ah.h,linked:S.tool==="direct"&&!e.altKey&&isSmooth(anchorsOf(l)[ah.i]),hist,moved:false};return}
@@ -310,13 +408,23 @@ card.addEventListener("pointerdown",e=>{
       if(e.shiftKey)S.anchors=S.anchors.includes(ah.i)?S.anchors.filter(x=>x!==ah.i):[...S.anchors,ah.i];else if(!S.anchors.includes(ah.i))S.anchors=[ah.i];
       drag={kind:"anchors",id:l.id,start:p,p0:clonePoints(anchorsOf(l)),hist,moved:false};render();return}
     // anywhere else: drag a box round points; a click selects the layer under it, or nothing
-    drag={kind:"amarq",start:p,last:p,shift:e.shiftKey,onSel:!!S.sel&&hit(p)?.id===S.sel};render();return}
+    drag={kind:"amarq",start:p,last:p,shift:e.shiftKey,onSel:!!S.sel&&hitLeaf(p)?.id===S.sel};render();return}
   if(S.tool==="text"){addLayer({...base("Type"),kind:"text",text:"KNIT",size:7,font:"'Barlow Condensed','Arial Narrow',sans-serif",bold:true,transform:{x:snap(p).x,y:snap(p).y,scaleX:1,scaleY:1,rotation:0}});return}
-  if(S.tool==="select"){const sel=S.layers.find(l=>l.id===S.sel);
-    if(sel){const b=bounds(sel);const near=q=>Math.hypot(q.x-p.x,q.y-p.y)<.9;
+  if(S.tool==="select"){const sel=byId(S.sel),add=e.shiftKey||e.ctrlKey||e.metaKey||S.multiTap;
+    if(sel&&!add){const b=bounds(sel);const near=q=>Math.hypot(q.x-p.x,q.y-p.y)<.9;
       if(near({x:b.x+b.w,y:b.y+b.h})){pushHistory();drag={kind:"scale",start:p,id:sel.id,t0:{...sel.transform},b0:b};return}
       if(near({x:b.x+b.w/2,y:b.y+b.h+2})){pushHistory();drag={kind:"rotate",start:p,id:sel.id,t0:{...sel.transform},b0:b};return}}
-    const h=hit(p);S.sel=h?h.id:null;if(h){pushHistory();drag={kind:"move",start:p,id:h.id,t0:{...h.transform}}}render();return}
+    // several layers (or a compound): the combined box's handles scale and turn them together
+    else if(hasSel()&&!add){const b=selBox(),near=q=>b&&Math.hypot(q.x-p.x,q.y-p.y)<.9;
+      if(near({x:b.x+b.w,y:b.y+b.h})){pushHistory();drag={kind:"gscale",start:p,b0:b,items:snapLeaves(),hist:S.history[S.history.length-1]};return}
+      if(near({x:b.x+b.w/2,y:b.y+b.h+2})){pushHistory();drag={kind:"grotate",start:p,b0:b,items:snapLeaves(),hist:S.history[S.history.length-1]};return}}
+    const h=hit(p);
+    // Shift, Ctrl or ⌘ (or Select multiple on a phone): a click adds or takes away a shape; a drag on empty card adds a box's worth
+    if(add){if(h){S.sels=toggleId(S.sels,h.id);S.selAnchor=h.id;render();selectedSay();return}
+      drag={kind:"smarq",start:p,last:p,add:true,moved:false};render();return}
+    // on a selected layer: drag the whole selection. On another layer: select it alone and drag it. On empty card: a marquee
+    if(overSelLayer(p)||h){if(!overSelLayer(p))S.sel=h.id;pushHistory();drag={kind:"gmove",start:p,items:snapLeaves(),hist:S.history[S.history.length-1],moved:false};render();return}
+    drag={kind:"smarq",start:p,last:p,add:false,moved:false};render();return}
   drag={kind:"shape",start:snap(p),last:snap(p)};
 },{signal:sig});
 function ghost(p){gGhost.innerHTML="";if(!p||!(S.tool==="pencil"||S.tool==="eraser"))return;const c=Math.floor(p.x),r=Math.floor(p.y);if(c<0||r<0||c>=COLS||r>=ROWS)return;gGhost.append(el("circle",{cx:c+.5,cy:r+.5,r:.4,class:"ghost"+(S.tool==="eraser"?" erase":"")}))}
@@ -329,7 +437,15 @@ card.addEventListener("pointermove",e=>{
   if(drag.kind==="lasso"){const q=drag.pts[drag.pts.length-1];if(Math.hypot(p.x-q.x,p.y-q.y)>.15){drag.pts.push(p);render()}return}
   if(drag.kind==="pen"){const a=S.pen[S.pen.length-1];if(!a||(!a.out&&Math.hypot(p.x-a.x,p.y-a.y)<.3))return;S.pen[S.pen.length-1]=makeSmooth(a,p);render();return}
   if(drag.kind==="amarq"){drag.last=p;render();return}
-  const l=S.layers.find(x=>x.id===drag.id);
+  if(drag.kind==="smarq"){drag.last=p;if(Math.hypot(p.x-drag.start.x,p.y-drag.start.y)>.2)drag.moved=true;render();return}
+  if(drag.kind==="gmove"){const d=snap({x:p.x-drag.start.x,y:p.y-drag.start.y});if(!drag.moved&&!d.x&&!d.y)return;drag.moved=true;for(const it of drag.items){it.l.transform.x=it.t0.x+d.x;it.l.transform.y=it.t0.y+d.y}compose();return}
+  if(drag.kind==="gscale"){const b=drag.b0;let fx=Math.max(.05,(p.x-b.x)/Math.max(b.w,.01)),fy=Math.max(.05,(p.y-b.y)/Math.max(b.h,.01));
+    // shapes turned to an odd angle can only scale evenly (unequal scaling would shear them)
+    if(e.shiftKey||!canScaleFreely(drag.items.map(it=>it.t0)))fx=fy=Math.max(fx,fy);
+    for(const it of drag.items)it.l.transform=scaleTransform(it.t0,{x:b.x,y:b.y},fx,fy);drag.moved=true;compose();return}
+  if(drag.kind==="grotate"){const cx=drag.b0.x+drag.b0.w/2,cy=drag.b0.y+drag.b0.h/2;const a0=Math.atan2(drag.start.y-cy,drag.start.x-cx),a1=Math.atan2(p.y-cy,p.x-cx);let deg=(a1-a0)*180/Math.PI;if(e.shiftKey)deg=Math.round(deg/15)*15;
+    for(const it of drag.items)it.l.transform=rotateTransform(it.t0,{x:cx,y:cy},deg);drag.moved=true;compose();return}
+  const l=byId(drag.id);
   if(!l&&drag.kind!=="shape")return;
   // anchors move together, by whole half cells like shapes do, worked out from where the drag started
   if(drag.kind==="anchors"){const d=snap({x:p.x-drag.start.x,y:p.y-drag.start.y});if(!drag.moved&&!d.x&&!d.y)return;
@@ -358,16 +474,21 @@ const endDrag=()=>{
   if(wasDrag.kind==="marqmove"){card.classList.remove("moving");if(!wasDrag.dx&&!wasDrag.dy){if(S.history[S.history.length-1]===wasDrag.hist)S.history.pop()}else a11ySay(`Moved ${moved(wasDrag.dx,wasDrag.dy)}`)}
   // anchor edits are one undo step per drag; a click that changed nothing leaves no step behind
   if(["anchors","handle","convert"].includes(wasDrag.kind)){const unstep=()=>{if(S.history[S.history.length-1]===wasDrag.hist)S.history.pop()};
-    if(wasDrag.kind==="convert"&&!wasDrag.moved){const l=S.layers.find(x=>x.id===wasDrag.id),a=l&&anchorsOf(l)?.[wasDrag.i];
+    if(wasDrag.kind==="convert"&&!wasDrag.moved){const l=byId(wasDrag.id),a=l&&anchorsOf(l)?.[wasDrag.i];
       // Convert Anchor Point, click: a point with handles becomes a corner
       if(a&&(a.in||a.out)){asPath(l);l.points[wasDrag.i]=makeCorner(l.points[wasDrag.i]);compose();a11ySay("Corner point")}else unstep()}
     else if(!wasDrag.moved)unstep()}
-  if(wasDrag.kind==="amarq"){const l=S.layers.find(x=>x.id===S.sel),a=wasDrag.start,b=wasDrag.last;
-    if(Math.abs(b.x-a.x)<.2&&Math.abs(b.y-a.y)<.2){if(!wasDrag.onSel){S.sel=hit(a)?.id??null}if(!wasDrag.shift)S.anchors=[]}
+  if(["gmove","gscale","grotate"].includes(wasDrag.kind)&&!wasDrag.moved&&S.history[S.history.length-1]===wasDrag.hist)S.history.pop(); // a click that moved nothing
+  if(wasDrag.kind==="gmove"&&wasDrag.moved&&selNodes().length>1)a11ySay(`${selNodes().length} shapes moved`);
+  if(wasDrag.kind==="smarq"){if(wasDrag.moved){const r=boxFrom(wasDrag.start,wasDrag.last),got=S.layers.filter(n=>touchesBox(n,r)).map(n=>n.id);
+      S.sels=normaliseSelection(S.layers,wasDrag.add?unionIds(S.sels,got):got);S.selAnchor=got[got.length-1]??S.selAnchor;selectedSay()}
+    else if(!wasDrag.add)clearSel()}
+  if(wasDrag.kind==="amarq"){const l=byId(S.sel),a=wasDrag.start,b=wasDrag.last;
+    if(Math.abs(b.x-a.x)<.2&&Math.abs(b.y-a.y)<.2){if(!wasDrag.onSel){S.sel=hitLeaf(a)?.id??null}if(!wasDrag.shift)S.anchors=[]}
     else if(l&&anchorsOf(l)){const x0=Math.min(a.x,b.x),x1=Math.max(a.x,b.x),y0=Math.min(a.y,b.y),y1=Math.max(a.y,b.y);
       const inside=anchorsOf(l).map((q,i)=>[i,tf(l.transform,q)]).filter(([,q])=>q.x>=x0&&q.x<=x1&&q.y>=y0&&q.y<=y1).map(([i])=>i);
       S.anchors=wasDrag.shift?[...new Set([...S.anchors,...inside])]:inside;if(inside.length)a11ySay(`${S.anchors.length} point${S.anchors.length===1?"":"s"} selected`)}}
-  render();if(!["shape","marq","lasso","amarq","pen"].includes(wasDrag.kind))drawKnitNow();
+  render();if(!["shape","marq","lasso","amarq","smarq","pen"].includes(wasDrag.kind))drawKnitNow();
 };
 card.addEventListener("pointerup",endDrag,{signal:sig});card.addEventListener("pointercancel",endDrag,{signal:sig}); // a touch can be cancelled by the system
 card.addEventListener("pointerleave",()=>{hover=null;ghost(null)},{signal:sig});
@@ -388,16 +509,22 @@ window.addEventListener("keydown",e=>{
   if(e.key==="Escape"&&!PHONE.matches&&appRoot.classList.contains("focus")&&!drag&&!S.pen.length){toggleFocus();return}
   if(e.key==="Escape"&&drag){if(cancelMove()){e.preventDefault();return}if(drag.kind==="lasso"){drag=null;render();a11ySay("Cancelled");return}}
   if(S.tool==="pen"){if(e.key==="Enter")penFinish(!e.shiftKey);if(e.key==="Escape"){S.pen=[];render()}}
+  // Escape with shapes selected (and nothing else under way) deselects them
+  else if(e.key==="Escape"&&!drag&&hasSel()&&!S.marq&&!overlays.length){clearSel();return}
   const mod=e.metaKey||e.ctrlKey,k=e.key.toLowerCase();
+  // Ctrl+A select all, Ctrl+Shift+A deselect, Ctrl+] / Ctrl+[ forward and backward, with Shift to the front and back (./keys.ts)
+  const cmd=commandForKey({key:e.key,code:e.code,mod,shift:e.shiftKey,alt:e.altKey});
+  if(cmd&&!drag){e.preventDefault();if(cmd==="selectAll")selectAll();else if(cmd==="deselect"){if(S.marq&&isSelTool(S.tool))marqOp("none");else clearSel()}
+    else restack(cmd==="forward"||cmd==="front"?1:-1,cmd==="front"||cmd==="back");return}
   // M picks the selection tool chosen last; M again (or Shift+M) switches between marquee and lasso
   if(k==="m"&&!mod&&!e.altKey){const last=S.groupLast.marquee;if(!drag)setTool(isSelTool(S.tool)||e.shiftKey?SEL_TOOLS[(SEL_TOOLS.indexOf(last)+1)%SEL_TOOLS.length]:last);return}
   if(!mod&&!e.altKey&&toolForKey(e.key)&&!drag)setTool(toolForKey(e.key));
-  if((e.key==="Delete"||e.key==="Backspace")){if(isAnchorTool(S.tool)&&S.sel&&S.anchors.length){e.preventDefault();deleteAnchors()}else if(S.marq)marqOp("clear");else if(S.sel)removeLayer(S.sel)}
-  if(mod&&k==="c"){if(S.marq){e.preventDefault();marqOp("copy")}else if(S.sel){e.preventDefault();copyLayer(false)}}
-  if(mod&&k==="x"&&S.sel&&!S.marq){e.preventDefault();copyLayer(true)}
+  if((e.key==="Delete"||e.key==="Backspace")){if(isAnchorTool(S.tool)&&S.sel&&S.anchors.length){e.preventDefault();deleteAnchors()}else if(S.marq)marqOp("clear");else if(hasSel()){e.preventDefault();removeSel()}}
+  if(mod&&k==="c"){if(S.marq){e.preventDefault();marqOp("copy")}else if(hasSel()){e.preventDefault();copyLayer(false)}}
+  if(mod&&k==="x"&&hasSel()&&!S.marq){e.preventDefault();copyLayer(true)}
   if(mod&&k==="v"){if(isSelTool(S.tool)&&S.clip){e.preventDefault();marqOp("paste")}else if(S.layerClip){e.preventDefault();pasteLayers()}else if(S.clip){e.preventDefault();marqOp("paste")}}
-  if(mod&&k==="d"&&S.sel){e.preventDefault();duplicateLayer()}
-  if(S.marq&&!S.sel&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();if(drag)return;
+  if(mod&&k==="d"&&hasSel()){e.preventDefault();duplicateSel()}
+  if(S.marq&&!hasSel()&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();if(drag)return;
     // a run of nudges is one undo step: history is only added when something else has been done since the last nudge
     if(!nudgeHist||S.history[S.history.length-1]!==nudgeHist){pushHistory();nudgeHist=S.history[S.history.length-1]}
     const dx=e.key==="ArrowLeft"?-1:e.key==="ArrowRight"?1:0,dy=e.key==="ArrowUp"?1:e.key==="ArrowDown"?-1:0;marqShift(dx,dy);drawKnitNow();a11ySay(`Moved ${moved(dx,dy)}`)}
@@ -407,18 +534,21 @@ window.addEventListener("keydown",e=>{
   // arrow keys nudge the selected anchor points (Direct Selection) or else the selected layer; a run of nudges is one undo step
   if(S.sel&&isAnchorTool(S.tool)&&S.anchors.length&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();if(drag)return;const d=e.shiftKey?5:.5;
     nudgeAnchors(e.key==="ArrowLeft"?-d:e.key==="ArrowRight"?d:0,e.key==="ArrowUp"?d:e.key==="ArrowDown"?-d:0);return}
-  if(S.sel&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();const l=S.layers.find(x=>x.id===S.sel);const d=e.shiftKey?5:.5;if(e.key==="ArrowLeft")l.transform.x-=d;if(e.key==="ArrowRight")l.transform.x+=d;if(e.key==="ArrowUp")l.transform.y+=d;if(e.key==="ArrowDown")l.transform.y-=d;compose()}
+  // arrow keys move the selected shapes, one or several (Shift: five stitches or rows); a run of nudges is one undo step
+  if(hasSel()&&!S.marq&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();if(drag)return;const d=e.shiftKey?5:.5;
+    nudgeSel(e.key==="ArrowLeft"?-d:e.key==="ArrowRight"?d:0,e.key==="ArrowUp"?d:e.key==="ArrowDown"?-d:0)}
 },{signal:sig});
 
 /* ============ copy / paste vector layers ============ */
 S.layerClip=null;S.pasteN=0;
 try{const j=JSON.parse(localStorage.getItem("pcs-layer-clip")||"null");if(Array.isArray(j))S.layerClip=j}catch{}
-function copyLayer(cut){const l=S.layers.find(x=>x.id===S.sel);if(!l)return;S.layerClip=[JSON.parse(JSON.stringify(l))];S.pasteN=0;try{localStorage.setItem("pcs-layer-clip",JSON.stringify(S.layerClip))}catch{}
-  if(cut){removeLayer(l.id);toast("Cut")}else toast("Copied shape")}
-function pasteLayers(){if(!S.layerClip)return;pushHistory();S.pasteN++;let last=null;
-  for(const src of S.layerClip){const c=JSON.parse(JSON.stringify(src));c.id=uid();c.name=src.name.replace(/( copy)+$/,"")+" copy";c.transform.x+=S.pasteN;c.transform.y-=S.pasteN;S.layers.push(c);last=c}
-  S.sel=last.id;setTool("select");compose();toast("Pasted")}
-function duplicateLayer(){const l=S.layers.find(x=>x.id===S.sel);if(!l)return;const c=JSON.parse(JSON.stringify(l));c.id=uid();c.name=l.name+" copy";c.transform.x+=1;c.transform.y-=1;addLayer(c)}
+/* Copy and cut take every selected shape (a compound with what is in it); paste puts them on top and selects them. */
+function copyLayer(cut){const ns=selNodes();if(!ns.length)return;S.layerClip=ns.map(n=>JSON.parse(JSON.stringify(n)));S.pasteN=0;try{localStorage.setItem("pcs-layer-clip",JSON.stringify(S.layerClip))}catch{}
+  if(cut){removeSel();toast("Cut")}else toast(ns.length===1?"Copied shape":`Copied ${ns.length} shapes`)}
+function pasteLayers(){if(!S.layerClip)return;pushHistory();S.pasteN++;const made=[];
+  for(const src of S.layerClip){const c=cloneNode(src,uid);c.name=src.name.replace(/( copy)+$/,"")+" copy";shiftNode(c,S.pasteN,-S.pasteN);S.layers.push(c);made.push(c.id)}
+  S.sels=made;setTool("select");compose();toast("Pasted")}
+const duplicateLayer=duplicateSel;
 
 /* ============ tools rail ============ */
 const ICON={
@@ -430,7 +560,7 @@ const ICON={
   text:'<path d="M5 6h14M12 6v13M9 19h6"/>',marquee:'<path d="M4 4h4M10 4h4M16 4h4M4 20h4M10 20h4M16 20h4M4 8v4M4 14v4M20 8v4M20 14v4" stroke-dasharray="0"/>',upload:'<path d="M12 16V4m0 0L8 8m4-4l4 4M4 16v4h16v-4"/>',
   lasso:'<path d="M8.5 17.4C5.3 16.4 3 14 3 11.3 3 7.3 7 4 12 4s9 3.3 9 7.3-4 7.3-9 7.3c-1.2 0-2.4-.2-3.5-.5"/><path d="M8.5 17.4c-1 1.5-.7 3 .6 4"/>'
 };
-const TOOLS=[["hand","Hand","Drag to move around the card. Space+drag or the middle mouse button pans with any tool."],["select","Select","Click a shape to select it. Drag to move; the corner handle scales (hold Shift for uniform); the stem handle rotates (Shift snaps to 15°). Arrow keys nudge. Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste shapes; Ctrl+D duplicates."],["direct","Direct select","Click a shape to show its anchor points. Drag a point to move it; Shift+click adds points to the selection, or drag a box round them. Drag a handle to reshape a curve; Alt+drag moves one handle on its own. Arrow keys nudge, Delete removes a point. A rectangle, ellipse, polygon or star becomes a path when you first change one of its points."],["marquee","Marquee","Drag a box round holes. Drag inside to move; Esc cancels. Ctrl+C / Ctrl+V copy and paste."],["lasso","Lasso","Draw round holes. Drag inside to move; Esc cancels. Ctrl+C / Ctrl+V copy and paste."],["pencil","Pencil","Paint holes by hand. Drag to draw."],["eraser","Eraser","Erase hand-painted holes."],
+const TOOLS=[["hand","Hand","Drag to move around the card. Space+drag or the middle mouse button pans with any tool."],["select","Select","Click a shape to select it; Shift+click adds or removes one, and dragging a box on empty card selects every shape it touches (Ctrl+A selects all, Esc deselects). Drag to move; the corner handle scales (hold Shift for uniform); the stem handle rotates (Shift snaps to 15°). Arrow keys nudge. Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste shapes; Ctrl+D duplicates."],["direct","Direct select","Click a shape to show its anchor points. Drag a point to move it; Shift+click adds points to the selection, or drag a box round them. Drag a handle to reshape a curve; Alt+drag moves one handle on its own. Arrow keys nudge, Delete removes a point. A rectangle, ellipse, polygon or star becomes a path when you first change one of its points."],["marquee","Marquee","Drag a box round holes. Drag inside to move; Esc cancels. Ctrl+C / Ctrl+V copy and paste."],["lasso","Lasso","Draw round holes. Drag inside to move; Esc cancels. Ctrl+C / Ctrl+V copy and paste."],["pencil","Pencil","Paint holes by hand. Drag to draw."],["eraser","Eraser","Erase hand-painted holes."],
   ["pen","Pen","Click to place a corner point; drag as you place one to make it smooth. Double-click or Enter closes the shape, Shift+Enter leaves it open, Esc cancels."],["convert","Convert point","Click a smooth point to make it a corner. Drag from a corner point to pull out smooth handles. Drag a handle to move it on its own."],["line","Line","Drag a straight line."],["rect","Rect","Drag a box."],["ellipse","Ellipse","Drag a box; the ellipse fits inside."],["polygon","Poly","Drag a box; set the sides in the layer panel."],["star","Star","Drag a box; set the points and inner radius in the layer panel."],["text","Type","Click to place type, then edit it in the layer panel."]];
 /* Phone: the rail is a grid along the bottom, so tools are 44px targets and the hover labels go. */
 const TOOL_CLS="tool phone:h-11 phone:w-auto phone:min-w-11 phone:rounded-xl phone:[&_small]:hidden phone:[&_svg]:size-[21px]";
@@ -542,35 +672,62 @@ document.getElementById("svgfile").addEventListener("change",async e=>{
 
 /* ============ layers panel ============ */
 const INVERT_ICON='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5a7.5 7.5 0 010 15z" fill="currentColor"/></svg>';
+const CARET_ICON='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
+/* The list, top of the stack first. A compound is a row with its mode and a button that shows or hides the layers in it,
+   which follow indented. Click selects a row; Ctrl or ⌘+click (or Select multiple on a phone) adds or takes it away;
+   Shift+click selects every row from the one clicked last. The list and the card share one selection. */
 const renderLayers=()=>{
   const list=document.getElementById("layerList");
   // the list is rebuilt on every change: note which row control had focus, so keyboard users stay on it
   const a=document.activeElement,row=a&&list.contains(a)?a.closest(".layer"):null,back=row&&{id:row.dataset.id,act:a.dataset.act};
   list.innerHTML="";
   if(!S.layers.length){list.innerHTML='<div class="layer empty">No vector layers yet. Hand-painted holes sit underneath every layer.</div>'}
-  [...S.layers].reverse().forEach(l=>{const d=document.createElement("div");d.className="layer"+(l.id===S.sel?" sel":"")+(l.inverted?" inv":"");d.dataset.id=l.id;
-    d.innerHTML=`<label class="contents phone:grid phone:size-11 phone:flex-none phone:place-items-center"><input type="checkbox" data-act="vis" ${l.visible?"checked":""} title="Visible" aria-label="Visible"></label><button class="nm" data-act="nm"></button><button class="ic" data-act="inv" aria-label="Invert" aria-pressed="${!!l.inverted}" title="Invert: this layer clears holes instead of punching them">${INVERT_ICON}</button><button class="ic" data-act="up" title="Up" aria-label="Move up">↑</button><button class="ic" data-act="down" title="Down" aria-label="Move down">↓</button><button class="ic" data-act="del" title="Delete" aria-label="Delete">×</button>`;
+  const order=[];
+  const pick=(e,id)=>{if(e.shiftKey)S.sels=rangeIds(order,S.selAnchor,id);else if(e.ctrlKey||e.metaKey||S.multiTap){S.sels=toggleId(S.sels,id);S.selAnchor=id}else S.sel=id;
+    if(S.tool!=="select"&&!isAnchorTool(S.tool)&&S.sels.length>1)setTool("select");render();if(S.sels.length>1)selectedSay()};
+  const addRow=(l,lvl,parent)=>{const cmp=isCompound(l),d=document.createElement("div");order.push(l.id);
+    d.className="layer"+(isSelected(l.id)?" sel":"")+(l.inverted&&!parent?" inv":"")+(cmp?" cmp":"")+(lvl?" child":"");d.dataset.id=l.id;if(lvl)d.style.setProperty("--lvl",lvl);
+    const open=cmp&&!S.collapsed.has(l.id);
+    d.innerHTML=(cmp?`<button class="ic tog" data-act="tog" aria-expanded="${open}" aria-label="${open?"Hide":"Show"} the shapes in this compound" title="${open?"Hide":"Show"} the shapes in it">${CARET_ICON}</button>`:"")+
+      `<label class="contents phone:grid phone:size-11 phone:flex-none phone:place-items-center"><input type="checkbox" data-act="vis" ${l.visible?"checked":""} title="Visible" aria-label="Visible"></label><button class="nm" data-act="nm" aria-pressed="${isSelected(l.id)}"></button>`+
+      (cmp?`<span class="mode" title="${MODE_HINTS[l.mode]}">${MODE_LABELS[l.mode]}</span>`:"")+
+      (parent?"":`<button class="ic" data-act="inv" aria-label="Invert" aria-pressed="${!!l.inverted}" title="Invert: this ${cmp?"compound":"layer"} clears holes instead of punching them">${INVERT_ICON}</button>`)+
+      `<button class="ic" data-act="up" title="Up" aria-label="Move up">↑</button><button class="ic" data-act="down" title="Down" aria-label="Move down">↓</button><button class="ic" data-act="del" title="Delete" aria-label="Delete">×</button>`;
     d.querySelector(".nm").textContent=l.name;
     d.querySelector("input").onchange=e=>{l.visible=e.target.checked;compose()};
-    const on=(act,fn)=>d.querySelector(`[data-act=${act}]`).onclick=fn;
-    on("nm",()=>{S.sel=l.id;render()});on("inv",()=>toggleInvert(l.id));on("up",()=>moveLayer(l.id,1));on("down",()=>moveLayer(l.id,-1));on("del",()=>removeLayer(l.id));
-    list.append(d)});
+    const on=(act,fn)=>{const b=d.querySelector(`[data-act=${act}]`);if(b)b.onclick=fn};
+    on("nm",e=>pick(e,l.id));on("inv",()=>toggleInvert(l.id));on("up",()=>moveLayer(l.id,1));on("down",()=>moveLayer(l.id,-1));on("del",()=>removeLayer(l.id));
+    on("tog",()=>{if(S.collapsed.has(l.id))S.collapsed.delete(l.id);else S.collapsed.add(l.id);renderLayers()});
+    list.append(d);
+    if(open)[...l.children].reverse().forEach(k=>addRow(k,lvl+1,l))};
+  [...S.layers].reverse().forEach(l=>addRow(l,0,null));
   if(back)list.querySelector(`.layer[data-id="${CSS.escape(back.id)}"] [data-act=${back.act}]`)?.focus({preventScroll:true});
-  renderProps();
+  syncPathfinder();renderProps();
 };
+/* ============ Pathfinder panel ============ */
+/* Mode buttons work on two or more selected layers (making a compound), or on one selected compound (changing its mode).
+   Release and Expand work on selected compounds. See ./pathfinder.ts and docs/decisions for the model. */
+document.getElementById("pathfinder").querySelectorAll("[data-pf]").forEach(b=>{const m=b.dataset.pf;b.setAttribute("aria-label",MODE_LABELS[m]);b.title=`${MODE_LABELS[m]}: ${MODE_HINTS[m]}`;b.onclick=()=>pathfinder(m)});
+document.getElementById("pfRelease").onclick=releaseSel;document.getElementById("pfExpand").onclick=expandSel;
+function syncPathfinder(){const ns=selNodes(),one=ns.length===1&&isCompound(ns[0]),can=ns.length>=2||one,cs=ns.filter(isCompound);
+  document.getElementById("pathfinder").querySelectorAll("[data-pf]").forEach(b=>{b.disabled=!can;b.setAttribute("aria-pressed",String(one&&ns[0].mode===b.dataset.pf))});
+  const rel=document.getElementById("pfRelease"),exp=document.getElementById("pfExpand"),why=cs.length===1&&ns.length===1?expandBlocker(cs[0]):"Select one compound";
+  rel.disabled=!cs.length;exp.disabled=!!why;exp.title=why||"Bake the compound into plain paths with the same outline";
+  document.getElementById("pfNote").textContent=one?`${ns[0].name}: ${MODE_LABELS[ns[0].mode]}. ${MODE_HINTS[ns[0].mode]}`:can?`${ns.length} shapes selected. Choose how to combine them.`:"Select two or more shapes (Shift+click, or drag a box with the Select tool) to combine them."}
 /* Inverted layers clear the holes they cover (pencil holes and holes from layers below) instead of punching them. */
-function toggleInvert(id){const l=S.layers.find(x=>x.id===id);if(!l)return;pushHistory();if(l.inverted)delete l.inverted;else l.inverted=true;compose();a11ySay(`${l.name}: ${l.inverted?"inverted, clears holes":"normal, punches holes"}`)}
-function moveLayer(id,dir){const i=S.layers.findIndex(l=>l.id===id),j=i+dir;if(i<0||j<0||j>=S.layers.length)return;[S.layers[i],S.layers[j]]=[S.layers[j],S.layers[i]];compose()}
-function removeLayer(id){pushHistory();S.layers=S.layers.filter(l=>l.id!==id);if(S.sel===id)S.sel=null;compose()}
+function toggleInvert(id){const f=findNode(S.layers,id),l=f?.node;if(!l)return;if(f.parent){toast("Invert belongs to the compound");return}pushHistory();if(l.inverted)delete l.inverted;else l.inverted=true;compose();a11ySay(`${l.name}: ${l.inverted?"inverted, clears holes":"normal, punches holes"}`)}
+/* A row's up and down buttons: that layer one step, within its own list, as one undo step. */
+function moveLayer(id,dir){const f=findNode(S.layers,id);if(!f)return;const j=f.index+dir;if(j<0||j>=f.list.length)return;pushHistory();[f.list[f.index],f.list[j]]=[f.list[j],f.list[f.index]];compose()}
+function removeLayer(id){const f=findNode(S.layers,id);if(!f)return;pushHistory();f.list.splice(f.index,1);pruneEmpty();S.sels=S.sels.filter(x=>byId(x));compose()}
 function num(label,val,on,step=.5,full=false){const w=document.createElement("label");w.className="f"+(full?" full":"");w.innerHTML=`${label}<input type="number" step="${step}">`;const i=w.querySelector("input");i.value=+(+val).toFixed(2);i.onchange=()=>on(parseFloat(i.value)||0);return w}
 function renderProps(){
-  const box=document.getElementById("props");const l=S.layers.find(x=>x.id===S.sel);
+  const box=document.getElementById("props");const l=byId(S.sel);
   // Typing in a field calls compose(), which re-renders; rebuilding the panel then would destroy the field and drop focus.
   const a=document.activeElement;if(l&&box.dataset.sel===l.id&&a&&box.contains(a)&&a.matches("input:not([type=checkbox]),select,textarea"))return;
-  box.innerHTML="";box.dataset.sel=l?l.id:"";if(!l)return;
+  box.innerHTML="";box.dataset.sel=l?l.id:"";if(!l){renderGroupProps(box);return}const inCmp=!!findNode(S.layers,l.id)?.parent;
   const p=document.createElement("div");p.className="props";
   const nm=document.createElement("label");nm.className="f full";nm.innerHTML="Name<input>";nm.querySelector("input").value=l.name;nm.querySelector("input").onchange=e=>{l.name=e.target.value;renderLayers()};p.append(nm);
-  const st=document.createElement("div");st.className="full row";st.innerHTML=`<button class="chip ${l.fill?"on":""}">Fill</button><button class="chip ${l.stroke?"on":""}">Outline</button><button class="chip ${l.inverted?"on":""}" aria-pressed="${!!l.inverted}" title="This layer clears holes instead of punching them">Invert</button>`;const cb=st.querySelectorAll("button");cb[0].onclick=()=>{l.fill=!l.fill;compose()};cb[1].onclick=()=>{l.stroke=!l.stroke;compose()};cb[2].onclick=()=>{toggleInvert(l.id);box.querySelector(".props .row .chip:nth-child(3)")?.focus({preventScroll:true})};p.append(st);
+  const st=document.createElement("div");st.className="full row";st.innerHTML=`<button class="chip ${l.fill?"on":""}">Fill</button><button class="chip ${l.stroke?"on":""}">Outline</button><button class="chip ${l.inverted&&!inCmp?"on":""}" aria-pressed="${!!l.inverted&&!inCmp}" ${inCmp?'disabled title="Invert belongs to the compound this shape is in"':'title="This layer clears holes instead of punching them"'}>Invert</button>`;const cb=st.querySelectorAll("button");cb[0].onclick=()=>{l.fill=!l.fill;compose()};cb[1].onclick=()=>{l.stroke=!l.stroke;compose()};cb[2].onclick=()=>{toggleInvert(l.id);box.querySelector(".props .row .chip:nth-child(3)")?.focus({preventScroll:true})};p.append(st);
   p.append(num("Outline width",l.strokeWidth,v=>{l.strokeWidth=v;compose()}));
   if(l.kind==="rect"){p.append(num("Width",l.w,v=>{l.w=v;compose()}),num("Height",l.h,v=>{l.h=v;compose()}))}
   if(l.kind==="ellipse"){p.append(num("Radius X",l.rx,v=>{l.rx=v;compose()}),num("Radius Y",l.ry,v=>{l.ry=v;compose()}))}
@@ -592,6 +749,19 @@ function renderProps(){
   p.append(fl);
   box.append(p);
 }
+
+/* Properties for several layers, or for one compound. */
+function renderGroupProps(box){const ns=selNodes();if(!ns.length)return;const p=document.createElement("div");p.className="props";
+  const chips=(defs)=>{const r=document.createElement("div");r.className="full row";for(const[t,fn,title,off]of defs){const b=document.createElement("button");b.className="chip";b.textContent=t;if(title)b.title=title;if(off)b.disabled=true;b.onclick=fn;r.append(b)}return r};
+  const top=ns.filter(n=>!findNode(S.layers,n.id).parent),inv=top.length&&top.every(n=>n.inverted);
+  const invChip=()=>{const b=document.createElement("button");b.className="chip"+(inv?" on":"");b.textContent="Invert";b.setAttribute("aria-pressed",String(!!inv));b.title="These clear holes instead of punching them";b.disabled=!top.length;b.onclick=invertSel;return b};
+  if(ns.length===1&&isCompound(ns[0])){const c=ns[0];
+    const nm=document.createElement("label");nm.className="f full";nm.innerHTML="Name<input>";nm.querySelector("input").value=c.name;nm.querySelector("input").onchange=e=>{c.name=e.target.value;renderLayers()};p.append(nm);
+    const info=document.createElement("p");info.className="note full m-0";info.textContent=`Compound of ${c.children.length} shape${c.children.length===1?"":"s"}, ${MODE_LABELS[c.mode]}: ${MODE_HINTS[c.mode]} Pick a shape in the list to edit it.`;p.append(info);
+    const r=chips([["Release",releaseSel,"Put the shapes back as separate layers"],["Expand",expandSel,expandBlocker(c)||"Bake into plain paths",!!expandBlocker(c)],["Duplicate",duplicateSel],["Copy",()=>copyLayer(false)]]);r.prepend(invChip());p.append(r)}
+  else{const info=document.createElement("p");info.className="note full m-0";info.textContent=`${ns.length} shapes selected. Drag to move them together; the corner handle scales and the stem turns them.`;p.append(info);
+    const r=chips([["Forward",()=>restack(1,false),keys("Bring forward (Ctrl+])")],["Backward",()=>restack(-1,false),keys("Send backward (Ctrl+[)")],["Duplicate",duplicateSel,keys("Ctrl+D")],["Copy",()=>copyLayer(false),keys("Ctrl+C")],["Delete",removeSel,"Delete"]]);r.prepend(invChip());p.append(r)}
+  box.append(p)}
 
 /* ============ knit preview ============ */
 const kc=document.getElementById("knit"),kctx=kc.getContext("2d");
@@ -725,7 +895,7 @@ function laserSvg(opts){
   const r=sp.holeDiameter/2,punch=(c,i)=>o.push(`<circle cx="${fmt(holeX(c))}" cy="${fmt(physY(i))}" r="${fmt(r)}"/>`);
   // fully punched rows at both ends (the overlap)
   for(let k=0;k<sp.fullRows;k++)for(let c=0;c<COLS;c++){punch(c,k);punch(c,total-1-k)}
-  if(!opts.blank)for(let row=0;row<ROWS;row++)for(let c=0;c<COLS;c++)if(get(S.composite,c,row))punch(c,prow(row));
+  if(!opts.blank)o.push(...holeCircles(S.composite,COLS,ROWS,(c,row)=>[holeX(c),physY(prow(row))],r)); // ./laser.ts
   o.push(`</g>`);
   if(opts.markings){const fs=Math.min(sp.holePitchY*.52,2.6),cap=fs*.72;o.push(`<g id="engrave">`);
     const yTop=physY(sp.fullRows+ROWS-1)-sp.holePitchY/2,yBot=physY(sp.fullRows)+sp.holePitchY/2,yRow1=physY(prow(0))+sp.holePitchY/2;
@@ -1023,7 +1193,7 @@ card.addEventListener("keydown",e=>{
   if(e.metaKey||e.ctrlKey||e.altKey)return;
   const k=a11yCursor();
   const mv={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,1],ArrowDown:[0,-1],PageUp:[0,10],PageDown:[0,-10]}[e.key];
-  if(mv&&!S.sel&&!S.marq){const s=e.shiftKey&&!e.key.startsWith("Page")?4:1;k.c=Math.max(0,Math.min(COLS-1,k.c+mv[0]*s));k.d=Math.max(0,Math.min(ROWS-1,k.d+mv[1]*s));
+  if(mv&&!hasSel()&&!S.marq){const s=e.shiftKey&&!e.key.startsWith("Page")?4:1;k.c=Math.max(0,Math.min(COLS-1,k.c+mv[0]*s));k.d=Math.max(0,Math.min(ROWS-1,k.d+mv[1]*s));
     e.preventDefault();e.stopPropagation();render();a11ySay(a11yCell());return}
   if(e.key==="Home"||e.key==="End"){k.c=e.key==="Home"?0:COLS-1;e.preventDefault();e.stopPropagation();render();a11ySay(a11yCell());return}
   if((e.key===" "||e.key==="Enter")&&S.tool!=="pen"){e.preventDefault();e.stopPropagation();
@@ -1065,6 +1235,14 @@ window.addEventListener("resize",()=>{if(!PHONE.matches||innerWidth===lastWidth)
 const penbar=document.getElementById("penbar");let touchInput=false;
 card.addEventListener("pointerdown",e=>{touchInput=e.pointerType!=="mouse"},{capture:true,signal:sig});
 penbar.querySelectorAll("[data-pen]").forEach(b=>b.onclick=()=>{const k=b.dataset.pen;if(k==="cancel"){S.pen=[];render()}else penFinish(k==="close")});
+/* Select multiple: touch has no Shift or Ctrl, so a bar offers a toggle that makes each tap add or take away a shape (on
+   the card and in the layers list), plus Select all and Deselect. It shows with the Select tool on phones and for touch. */
+const selbar=document.getElementById("selbar"),multiBtn=selbar.querySelector('[data-selbar="multi"]');
+multiBtn.onclick=()=>{S.multiTap=!S.multiTap;syncSelbar();a11ySay(S.multiTap?"Select multiple on: each tap adds or removes a shape":"Select multiple off")};
+selbar.querySelector('[data-selbar="all"]').onclick=selectAll;selbar.querySelector('[data-selbar="none"]').onclick=clearSel;
+function syncSelbar(){const on=S.tool==="select"&&(touchInput||PHONE.matches);if(!on&&S.multiTap&&S.tool!=="select")S.multiTap=false;
+  selbar.classList.toggle("on",on);multiBtn.classList.toggle("on",S.multiTap);multiBtn.setAttribute("aria-pressed",String(S.multiTap));
+  const n=selNodes().length;selbar.querySelector("[data-selcount]").textContent=n?`${n} selected`:"Shapes"}
 const syncPenbar=()=>penbar.classList.toggle("on",S.tool==="pen"&&S.pen.length>=2&&(touchInput||PHONE.matches));
 
 /* Two fingers anywhere on the stage pinch to zoom and drag to pan. Whatever the first finger had started (a painted hole,
@@ -1076,13 +1254,13 @@ stage.addEventListener("pointerdown",e=>{
   if(e.isPrimary){touches.clear();pinch=null} // a first finger means no others are down, whatever an earlier gesture left behind
   touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
   // this runs before the card's own handler, so it records the state the first finger is about to change
-  if(touches.size===1){beforeTouch={top:S.history[S.history.length-1],pen:S.pen.length,sel:S.sel,marq:S.marq&&{...S.marq},tool:S.tool};return}
+  if(touches.size===1){beforeTouch={top:S.history[S.history.length-1],pen:S.pen.length,sels:[...S.sels],marq:S.marq&&{...S.marq},tool:S.tool};return}
   e.stopPropagation();e.preventDefault();
   if(touches.size>2||pinch)return;
   drag=null;card.classList.remove("moving");if(pan){card.style.cursor=pan.cur;pan=null;stage.classList.remove("panning")}
   if(beforeTouch){const b=beforeTouch;beforeTouch=null;
     if(S.history[S.history.length-1]!==b.top){const h=S.history.pop();S.raster=h.raster;S.layers=h.layers}
-    S.sel=b.sel;S.marq=b.marq;if(S.tool!==b.tool)setTool(b.tool);S.pen.length=Math.min(S.pen.length,b.pen);compose()}
+    S.sels=b.sels;S.marq=b.marq;if(S.tool!==b.tool)setTool(b.tool);S.pen.length=Math.min(S.pen.length,b.pen);compose()}
   const m=pinchMid();pinch={d:m.d,z:S.zoom,x:m.x,y:m.y}},{capture:true,signal:sig});
 stage.addEventListener("pointermove",e=>{const t=touches.get(e.pointerId);if(!t)return;t.x=e.clientX;t.y=e.clientY;if(!pinch)return;
   e.stopPropagation();if(touches.size<2)return;
@@ -1095,7 +1273,7 @@ stage.addEventListener("pointerup",liftTouch,{capture:true,signal:sig});stage.ad
 
 /* Text layers are rasterised with web fonts. If a font arrives after the first draw the holes would differ from one load
    to the next, so the card is composed again once it is in. */
-document.fonts?.addEventListener?.("loadingdone",e=>{if(e.fontfaces&&e.fontfaces.length&&S.layers.some(l=>l.kind==="text"))compose()},{signal:sig});
+document.fonts?.addEventListener?.("loadingdone",e=>{if(e.fontfaces&&e.fontfaces.length&&leaves(S.layers).some(l=>l.kind==="text"))compose()},{signal:sig});
 
 /* ============ boot ============ */
 const start=saved=>{
@@ -1139,7 +1317,7 @@ const resetDom=()=>{
   shell.querySelectorAll("*").forEach(n=>{n.onclick=null;n.onchange=null;n.oninput=null});
   shell.querySelectorAll("input").forEach(i=>{if(i.type==="checkbox")i.checked=i.defaultChecked;else if(i.type!=="file")i.value=i.defaultValue});
   appRoot.classList.remove("focus");side.classList.remove("open");side.removeAttribute("role");side.removeAttribute("aria-modal");side.dataset.sheet="fabric";scrim.classList.remove("on");
-  modal.classList.remove("open");shareModal.classList.remove("open");q("marqbar").classList.remove("on");penbar.classList.remove("on");stage.classList.remove("hand","panning");card.classList.remove("moving");
+  modal.classList.remove("open");shareModal.classList.remove("open");q("marqbar").classList.remove("on");penbar.classList.remove("on");q("selbar").classList.remove("on");stage.classList.remove("hand","panning");card.classList.remove("moving");
   appRoot.querySelectorAll(".flyout").forEach(n=>n.remove());q("toast").classList.remove("show");q("hint").classList.remove("off");q("fabric").classList.remove("knit");delete q("props").dataset.sel;
   focusBtn.title="Hide panels (F)";focusBtn.setAttribute("aria-label","Hide panels");focusBtn.removeAttribute("aria-expanded");focusBtn.removeAttribute("aria-pressed");
   q("libBtn").hidden=true;q("libBtn").disabled=false;q("dlBtn").classList.add("hidden");q("tgMore").hidden=true;q("emailBox").hidden=true;
