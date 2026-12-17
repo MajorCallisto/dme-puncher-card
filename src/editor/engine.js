@@ -4,6 +4,10 @@
 // Layout and breakpoints are Tailwind classes; the few class strings built here are scanned by Tailwind too.
 /* eslint-disable */
 import { esc, fmt, outlinePath, sfPath, sfWidth } from "./laser";
+import { isApple, keyLabel, toolForKey, toolKeyLabel } from "./keys";
+import { CONVERTIBLE, clonePoints, composeGrid, flattenPath, isSmooth, layerRuns, makeCorner, makeSmooth, moveAnchor, moveHandle, pathD, removeAnchors, segments, shapeAnchors, untf } from "./vector";
+import { MAX_FILE_BYTES, parsePatternFile, patternFileName, serialisePattern } from "../lib/pattern-file";
+import { copySel, flipCells, lassoSel, moveCells, pasteClip, selCells, selHit, selOutline, selRect, shiftSel } from "./selection";
 /* Mounting. One editor is live at a time. mountEditor() wires the engine to the shell that is in the document and returns
    a teardown, which removes every listener, timer and animation frame the engine added, puts the shell back to the state
    React rendered it in, and clears the window globals. Mounting twice on the same shell returns the same teardown; mounting
@@ -39,6 +43,8 @@ const SPEC={name:"Brother KH260",cols:24,rows:60,holePitchX:4.5,holePitchY:5,hol
   loopDiameter:3.4,loopOutset:7.26,loopRowA:0.5,loopRowB:2.5,
   indentDepth:1.0,indentLength:20.25,indentTaper:1.4,cornerRadius:2.5,rowOffset:7,grid:false};
 const SPEC_DEFAULT={...SPEC};
+/* Shortcut text is written as Ctrl+, Alt+, Shift+ and shown with ⌘, ⌥, ⇧ on Apple platforms (./keys.ts). */
+const APPLE=isApple(navigator.userAgentData?.platform||navigator.platform),keys=t=>keyLabel(t,APPLE);
 const COLS=SPEC.cols; let ROWS=SPEC.rows; const MIN_ROWS=36, MAX_ROWS=200;
 const physRows=()=>ROWS+SPEC.fullRows*2;
 const cardH=()=>(physRows()-1)*SPEC.holePitchY+SPEC.endMargin*2;
@@ -59,11 +65,10 @@ const tf=(t,p)=>{const c=Math.cos(rad(t.rotation)),s=Math.sin(rad(t.rotation));c
 
 function outline(l){
   switch(l.kind){
-    case"path":return[l.points];
+    case"path":return[flattenPath(l.points,l.closed)]; // curves subdivided (./vector.ts), for bounds and hit tests
     case"rect":return[[{x:0,y:0},{x:l.w,y:0},{x:l.w,y:l.h},{x:0,y:l.h}]];
     case"ellipse":{const p=[];for(let i=0;i<48;i++){const a=i/48*Math.PI*2;p.push({x:Math.cos(a)*l.rx,y:Math.sin(a)*l.ry})}return[p]}
-    case"polygon":{const p=[];for(let i=0;i<l.sides;i++){const a=i/l.sides*Math.PI*2-Math.PI/2;p.push({x:Math.cos(a)*l.radius,y:Math.sin(a)*l.radius})}return[p]}
-    case"star":{const p=[];for(let i=0;i<l.points*2;i++){const a=i/(l.points*2)*Math.PI*2-Math.PI/2,r=i%2?l.inner:l.outer;p.push({x:Math.cos(a)*r,y:Math.sin(a)*r})}return[p]}
+    case"polygon":case"star":return[shapeAnchors(l).points]; // the same corners Convert to path gives
     case"text":{const w=l.text.length*l.size*.62;return[[{x:0,y:0},{x:w,y:0},{x:w,y:l.size},{x:0,y:l.size}]]}
     case"svg":{const h=l.viewBox.h/l.viewBox.w*l.w;return[[{x:0,y:0},{x:l.w,y:0},{x:l.w,y:h},{x:0,y:h}]]}
   }
@@ -83,10 +88,12 @@ const fontReady=l=>{const f=`${l.bold?700:400} 16px ${l.font}`;
   if(ok){fontSeen.set(f,true);return true}
   if(!fontSeen.has(f)){fontSeen.set(f,false);const done=()=>{fontSeen.set(f,true);if(!dead)compose()};document.fonts.load(f).then(done,done)}
   return false};
+/* A path's anchors into a Path2D: straight segments as lines, segments with handles as real cubic curves. */
+const tracePath=(p,pts,closed)=>{p.moveTo(pts[0].x,pts[0].y);for(const s of segments(pts,closed))if(s.curve)p.bezierCurveTo(s.c1.x,s.c1.y,s.c2.x,s.c2.y,s.b.x,s.b.y);else p.lineTo(s.b.x,s.b.y);if(closed)p.closePath()};
 function drawLayer(ctx,l){
   const paint=p=>{if(l.fill)ctx.fill(p,"nonzero");if(l.stroke){ctx.lineWidth=l.strokeWidth;ctx.stroke(p)}};
   switch(l.kind){
-    case"path":{if(l.points.length<2)return;const p=new Path2D();p.moveTo(l.points[0].x,l.points[0].y);for(let i=1;i<l.points.length;i++)p.lineTo(l.points[i].x,l.points[i].y);if(l.closed){p.closePath();paint(p)}else{ctx.lineWidth=Math.max(l.strokeWidth,.5);ctx.stroke(p)}return}
+    case"path":{if(l.points.length<2)return;const p=new Path2D();tracePath(p,l.points,l.closed);if(l.closed)paint(p);else{ctx.lineWidth=Math.max(l.strokeWidth,.5);ctx.stroke(p)}return}
     case"rect":{const p=new Path2D();p.rect(0,0,l.w,l.h);paint(p);return}
     case"ellipse":{const p=new Path2D();p.ellipse(0,0,Math.max(l.rx,.01),Math.max(l.ry,.01),0,0,Math.PI*2);paint(p);return}
     case"polygon":case"star":{const p=new Path2D();const pts=outline(l)[0];pts.forEach((q,i)=>i?p.lineTo(q.x,q.y):p.moveTo(q.x,q.y));p.closePath();paint(p);return}
@@ -94,17 +101,24 @@ function drawLayer(ctx,l){
     case"svg":{const sc=l.w/l.viewBox.w,h=l.viewBox.h*sc;ctx.save();ctx.translate(0,h);ctx.scale(sc,-sc);ctx.translate(-l.viewBox.x,-l.viewBox.y);ctx.lineWidth=l.strokeWidth/sc;for(const d of l.paths){const p=new Path2D(d);if(l.fill)ctx.fill(p,"nonzero");if(l.stroke)ctx.stroke(p)}ctx.restore();return}
   }
 }
-function rasterize(){
+/* The cells a set of layers covers: drawn together at RS px per cell, a cell is covered when its centre is. */
+function rasterRun(layers){
   const g=newGrid(); const ctx=rctx; ctx.setTransform(1,0,0,1,0,0); ctx.clearRect(0,0,rc.width,rc.height);
   ctx.fillStyle="#000";ctx.strokeStyle="#000";ctx.lineJoin="round";ctx.lineCap="round";
   const dxs=[0];if(S.tiling.left)dxs.push(COLS);if(S.tiling.right)dxs.push(-COLS);
   const dys=[0];if(S.tiling.bottom)dys.push(ROWS);if(S.tiling.top)dys.push(-ROWS);
-  for(const l of S.layers){if(!l.visible)continue;for(const dx of dxs)for(const dy of dys){ctx.save();ctx.setTransform(RS,0,0,-RS,0,ROWS*RS);ctx.translate(l.transform.x+dx,l.transform.y+dy);ctx.rotate(rad(l.transform.rotation));ctx.scale(l.transform.scaleX,l.transform.scaleY);drawLayer(ctx,l);ctx.restore()}}
+  for(const l of layers){for(const dx of dxs)for(const dy of dys){ctx.save();ctx.setTransform(RS,0,0,-RS,0,ROWS*RS);ctx.translate(l.transform.x+dx,l.transform.y+dy);ctx.rotate(rad(l.transform.rotation));ctx.scale(l.transform.scaleX,l.transform.scaleY);drawLayer(ctx,l);ctx.restore()}}
   const img=ctx.getImageData(0,0,rc.width,rc.height).data;
   for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){const px=c*RS+RS/2|0,py=(ROWS-1-r)*RS+RS/2|0;g[r*COLS+c]=img[(py*rc.width+px)*4+3]>127?1:0}
   return g;
 }
-function compose(){saveSoon();const v=rasterize();const out=newGrid();for(let i=0;i<out.length;i++)out[i]=(S.raster[i]|v[i])?1:0;S.composite=out;render();}
+/* The one place holes are worked out. The hand-painted raster goes first, then the visible layers bottom to top: a normal
+   layer punches the cells it covers, an inverted layer clears them (pencil holes and holes from layers below alike), and a
+   layer above an inverted one can punch again (composeGrid in ./vector.ts). Neighbouring layers of the same kind are drawn
+   in one pass, so a card with no inverted layers costs what it always did. The card view, knit preview, laser file and
+   share images all read S.composite, so they all agree. */
+const rasterize=()=>composeGrid(S.raster,layerRuns(S.layers).map(r=>({grid:rasterRun(r.layers),inverted:r.inverted})));
+function compose(){saveSoon();S.composite=rasterize();render();}
 function pushHistory(){S.history.push({rows:ROWS,raster:new Uint8Array(S.raster),layers:JSON.parse(JSON.stringify(S.layers))});if(S.history.length>40)S.history.shift()}
 
 /* ============ card svg: the real KH260 card, drawn from SPEC ============ */
@@ -131,7 +145,7 @@ function buildCard(){
   card.innerHTML="";if(typeof holeEls!=="undefined")holeEls.clear();
   const o=groupOrigin(),gt=`translate(${o.x} ${o.y}) scale(${CX()} ${-CY()})`;
   // the mask: paper everywhere except the punched holes
-  const defs=el("defs");defs.innerHTML=`<linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fffdf8"/><stop offset="1" stop-color="#f7f1e2"/></linearGradient><filter id="soft" x="-5%" y="-5%" width="110%" height="110%"><feGaussianBlur stdDeviation="0.4"/></filter><mask id="holemask" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><rect x="0" y="0" width="${W}" height="${H}" fill="#fff"/><g id="maskStatic"></g><g id="maskG" transform="${gt}"></g></mask>`;card.append(defs);
+  const defs=el("defs");defs.innerHTML=`<linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fffdf8"/><stop offset="1" stop-color="#f7f1e2"/></linearGradient><filter id="soft" x="-5%" y="-5%" width="110%" height="110%"><feGaussianBlur stdDeviation="0.4"/></filter><clipPath id="selclip"><rect x="0" y="0" width="${COLS}" height="${ROWS}"/></clipPath><mask id="holemask" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><rect x="0" y="0" width="${W}" height="${H}" fill="#fff"/><g id="maskStatic"></g><g id="maskG" transform="${gt}"></g></mask>`;card.append(defs);
   maskG=defs.querySelector("#maskG");const ms=defs.querySelector("#maskStatic");
   const hole=(xmm,ymm,d,rimCls)=>{ms.append(el("circle",{cx:X(xmm),cy:Y(ymm),r:d/2*PXMM,fill:"#000"}));rims.append(el("circle",{cx:X(xmm),cy:Y(ymm),r:d/2*PXMM+.4,class:rimCls||"rim"}))};
   const rims=el("g");
@@ -179,17 +193,27 @@ const render=()=>{
   // vectors
   gVec.innerHTML="";gUI.innerHTML="";const tabT=document.getElementById("tabText");if(tabT)tabT.textContent=(S.title||"").slice(0,22);
   if(!S.factory){
-  for(const l of S.layers){if(!l.visible)continue;for(const poly of outline(l)){const pts=poly.map(p=>tf(l.transform,p));const close=!(l.kind==="path"&&!l.closed);const d=pts.map((p,i)=>(i?"L":"M")+p.x+","+p.y).join(" ")+(close?"Z":"");gVec.append(el("path",{d,class:"vecline"+(l.id===S.sel?" sel":"")}))}}
+  // outlines: paths with their real curves; inverted layers get their own (dotted) line so they read as "clears holes"
+  for(const l of S.layers){if(!l.visible)continue;const cls="vecline"+(l.inverted?" inv":"")+(l.id===S.sel?" sel":"");
+    if(l.kind==="path"){if(l.points.length)gVec.append(el("path",{d:pathD(l.points,l.closed,p=>tf(l.transform,p)),class:cls}));continue}
+    for(const poly of outline(l)){const pts=poly.map(p=>tf(l.transform,p));const d=pts.map((p,i)=>(i?"L":"M")+p.x+","+p.y).join(" ")+"Z";gVec.append(el("path",{d,class:cls}))}}
   gUI.innerHTML="";
   const sel=S.layers.find(l=>l.id===S.sel);
-  if(sel){const b=bounds(sel);gUI.append(el("rect",{x:b.x,y:b.y,width:b.w,height:b.h,fill:"none",stroke:"#ffa300","stroke-width":1.2,"vector-effect":"non-scaling-stroke","stroke-dasharray":"3 3"}));
+  if(S.anchorLayer!==S.sel){S.anchors=[];S.anchorLayer=S.sel} // anchor selections belong to one layer
+  if(sel&&isAnchorTool(S.tool))drawAnchors(sel);
+  else if(sel){const b=bounds(sel);gUI.append(el("rect",{x:b.x,y:b.y,width:b.w,height:b.h,fill:"none",stroke:"#ffa300","stroke-width":1.2,"vector-effect":"non-scaling-stroke","stroke-dasharray":"3 3"}));
     gUI.append(el("rect",{x:b.x+b.w-.4,y:b.y+b.h-.4,width:.8,height:.8,class:"handle"}));
     gUI.append(el("line",{x1:b.x+b.w/2,y1:b.y+b.h,x2:b.x+b.w/2,y2:b.y+b.h+2,stroke:"#ffa300","stroke-width":1.2,"vector-effect":"non-scaling-stroke"}));
     gUI.append(el("circle",{cx:b.x+b.w/2,cy:b.y+b.h+2,r:.45,class:"handle"}))}
-  const mr=marqRect();document.getElementById("marqbar").classList.toggle("on",!!mr&&S.tool==="marquee");
-  if(mr)gUI.append(el("rect",{x:mr.x,y:mr.y,width:mr.w,height:mr.h,class:"marq"}));
+  document.getElementById("marqbar").classList.toggle("on",!!S.marq&&isSelTool(S.tool));
+  drawSel();
+  if(drag&&drag.kind==="lasso"&&drag.pts.length>1)gUI.append(el("polyline",{points:drag.pts.map(p=>p.x+","+p.y).join(" "),class:"lasso"}));
+  if(drag&&drag.kind==="amarq"){const a=drag.start,b=drag.last;gUI.append(el("rect",{x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),width:Math.abs(b.x-a.x),height:Math.abs(b.y-a.y),class:"lasso"}))}
   }
-  if(S.pen.length){const pts=[...S.pen,...(hover?[snap(hover)]:[])];gUI.append(el("polyline",{points:pts.map(p=>p.x+","+p.y).join(" "),fill:"none",stroke:"#ffa300","stroke-width":1.5,"vector-effect":"non-scaling-stroke"}));for(const p of S.pen)gUI.append(el("circle",{cx:p.x,cy:p.y,r:.25,fill:"#ffa300"}))}
+  // the pen's path so far, with its curves, and a rubber band to the pointer (unless a point is being dragged smooth)
+  if(S.pen.length){const pts=[...S.pen,...(hover&&!(drag&&drag.kind==="pen")?[snap(hover)]:[])];gUI.append(el("path",{d:pathD(pts,false),fill:"none",stroke:"#ffa300","stroke-width":1.5,"vector-effect":"non-scaling-stroke"}));
+    const last=S.pen[S.pen.length-1];for(const h of["in","out"])if(last[h]){gUI.append(el("line",{x1:last.x,y1:last.y,x2:last[h].x,y2:last[h].y,class:"hline"}));gUI.append(el("ellipse",{cx:last[h].x,cy:last[h].y,rx:.2,ry:.18,class:"hdot"}))}
+    for(const p of S.pen)gUI.append(el("circle",{cx:p.x,cy:p.y,r:.25,fill:"#ffa300"}))}
   if(drag&&drag.kind==="shape"){const a=drag.start,b=drag.last;gUI.append(el("rect",{x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),width:Math.abs(b.x-a.x),height:Math.abs(b.y-a.y),fill:"rgba(0,119,200,.15)",stroke:"#0077c8","stroke-width":1.2,"vector-effect":"non-scaling-stroke"}))}
   // stats, layers, knit
   let n=0;for(let i=0;i<S.composite.length;i++)n+=S.composite[i];
@@ -200,32 +224,93 @@ function ripple(c,r){const g=el("circle",{cx:c+.5,cy:dispRow(r)+.5,r:.5,class:"r
 
 /* ============ pointer tools ============ */
 let drag=null,hover=null;
+/* A selection (S.marq) is a box of cells in display rows, plus a mask for a lasso: see ./selection.ts. The marquee and
+   the lasso share it, and everything below works on either. */
 S.marq=null;S.clip=null;
-const marqRect=()=>{if(!S.marq)return null;const m=S.marq;return{x:Math.min(m.x0,m.x1),y:Math.min(m.y0,m.y1),w:Math.abs(m.x1-m.x0),h:Math.abs(m.y1-m.y0)}};
-function marqCells(){const r=marqRect();const out=[];if(!r)return out;for(let y=r.y;y<r.y+r.h;y++)for(let x=r.x;x<r.x+r.w;x++)out.push([x,y]);return out}
+const SEL_TOOLS=["marquee","lasso"],isSelTool=t=>SEL_TOOLS.includes(t);
+const marqRect=()=>selRect(S.marq);
+const marqCells=()=>selCells(S.marq);
+/* A selection moved past an edge carries on round the card, so its cells are wrapped onto the grid before indexing.
+   Selections are in display rows; logRow maps them to the raster's rows (the same in design layout, the only one with selections). */
+const at=(x,y)=>logRow(wrap(y,ROWS))*COLS+wrap(x,COLS);
+const selSize=()=>{const r=marqRect(),n=marqCells().length;return S.marq.mask?`${n} cell${n===1?"":"s"}`:`${r.w} by ${r.h}`};
 function marqOp(op){const r=marqRect();if(!r&&op!=="paste")return;pushHistory();
-  if(op==="none"){S.marq=null}
-  if(op==="fill")for(const[x,y]of marqCells())S.raster[y*COLS+x]=1;
-  if(op==="clear")for(const[x,y]of marqCells())S.raster[y*COLS+x]=0;
-  if(op==="invert")for(const[x,y]of marqCells())S.raster[y*COLS+x]^=1;
-  if(op==="fliph"||op==="flipv"){const buf=marqCells().map(([x,y])=>S.raster[y*COLS+x]);marqCells().forEach(([x,y])=>{const lx=x-r.x,ly=y-r.y;const sx=op==="fliph"?r.w-1-lx:lx,sy=op==="flipv"?r.h-1-ly:ly;S.raster[y*COLS+x]=buf[sy*r.w+sx]})}
-  if(op==="copy"){S.clip={w:r.w,h:r.h,cells:marqCells().map(([x,y])=>S.composite[y*COLS+x])};toast("Selection copied");S.history.pop();return}
-  if(op==="paste"){if(!S.clip){toast("Nothing copied yet");S.history.pop();return}const ox=r?r.x:0,oy=r?r.y:0;for(let y=0;y<S.clip.h;y++)for(let x=0;x<S.clip.w;x++){const tx=wrap(ox+x,COLS),ty=wrap(oy+y,ROWS);if(S.clip.cells[y*S.clip.w+x])S.raster[ty*COLS+tx]=1}S.marq={x0:ox,y0:oy,x1:ox+S.clip.w,y1:oy+S.clip.h}}
+  if(op==="none"){S.marq=null;a11ySay("Deselected")}
+  if(op==="fill")for(const[x,y]of marqCells())S.raster[at(x,y)]=1;
+  if(op==="clear")for(const[x,y]of marqCells())S.raster[at(x,y)]=0;
+  if(op==="invert")for(const[x,y]of marqCells())S.raster[at(x,y)]^=1;
+  if(op==="fliph"||op==="flipv")S.marq=flipCells(S.raster,S.marq,op==="fliph"?"h":"v",at);
+  if(op==="copy"){S.clip=copySel(S.composite,S.marq,at);toast("Selection copied");S.history.pop();return}
+  if(op==="paste"){if(!S.clip){toast("Nothing copied yet");S.history.pop();return}S.marq=pasteClip(S.raster,S.clip,r?r.x:0,r?r.y:0,at);a11ySay("Pasted")}
   compose();drawKnitNow()}
-function marqShift(dx,dy){const r=marqRect();if(!r)return;const buf=marqCells().map(([x,y])=>S.raster[y*COLS+x]);for(const[x,y]of marqCells())S.raster[y*COLS+x]=0;marqCells().forEach(([x,y],i)=>{if(buf[i])S.raster[wrap(y+dy,ROWS)*COLS+wrap(x+dx,COLS)]=1});S.marq={x0:S.marq.x0+dx,y0:S.marq.y0+dy,x1:S.marq.x1+dx,y1:S.marq.y1+dy};compose()}
+/* Moves the selected holes and the selection with them (arrow keys). Drag-moves go through moveFrom instead. */
+function marqShift(dx,dy){if(!S.marq)return;moveCells(S.raster,S.marq,dx,dy,at);S.marq=shiftSel(S.marq,dx,dy,COLS,ROWS);compose()}
+/* A drag-move is always worked out from where it started, so passing over other holes never picks them up. */
+const moveFrom=(d,dx,dy)=>{S.raster=new Uint8Array(d.base);moveCells(S.raster,d.sel0,dx,dy,at);S.marq=shiftSel(d.sel0,dx,dy,COLS,ROWS);compose()};
+const cancelMove=()=>{if(!drag||drag.kind!=="marqmove")return false;const d=drag;drag=null;card.classList.remove("moving");S.raster=d.base;S.marq=d.sel0;if(S.history[S.history.length-1]===d.hist)S.history.pop();compose();drawKnitNow();a11ySay("Cancelled");return true};
+const moved=(dx,dy)=>[dx&&`${Math.abs(dx)} ${dx<0?"left":"right"}`,dy&&`${Math.abs(dy)} ${dy<0?"down":"up"}`].filter(Boolean).join(", ");
+/* The selection outline. A selection that runs past an edge is drawn as pieces, each clipped to the card where it lands. */
+function drawSel(){const r=marqRect();if(!r)return;
+  const g=el("g",{"clip-path":"url(#selclip)"});const d=S.marq.mask?selOutline(S.marq):null;
+  for(const ox of[0,-COLS])for(const oy of[0,-ROWS]){if(r.x+ox>=COLS||r.x+r.w+ox<=0||r.y+oy>=ROWS||r.y+r.h+oy<=0)continue;
+    g.append(d?el("path",{d,transform:`translate(${ox} ${oy})`,class:"marq","fill-rule":"evenodd"}):el("rect",{x:r.x+ox,y:r.y+oy,width:r.w,height:r.h,class:"marq"}))}
+  gUI.append(g)}
 document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>marqOp(b.dataset.m));
 const toCard=e=>{const rect=card.getBoundingClientRect();const px=(e.clientX-rect.left)*(W/rect.width),py=(e.clientY-rect.top)*(H/rect.height);const o=groupOrigin();return{x:(px-o.x)/CX(),y:(o.y-py)/CY()}};
 const snap=p=>({x:Math.round(p.x*2)/2,y:Math.round(p.y*2)/2});
+const overSel=p=>{const cx=Math.floor(p.x),cy=Math.floor(p.y);return !!S.marq&&cx>=0&&cy>=0&&cx<COLS&&cy<ROWS&&selHit(S.marq,cx,cy,COLS,ROWS)};
 const hit=p=>{for(let i=S.layers.length-1;i>=0;i--){const b=bounds(S.layers[i]);if(p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h)return S.layers[i]}};
+/* ============ anchor points: Direct Selection (A) and Convert Anchor Point (Shift+C) ============ */
+/* Path points live in the layer's own space; the pointer is in card space, so it goes through untf() on the way in and
+   tf() on the way out. S.anchors holds the selected point indexes of the selected layer. A rectangle, ellipse, polygon or
+   star shows the points it would have as a path, and becomes that path the first time one of them is changed. */
+const ANCHOR_TOOLS=["direct","convert"],isAnchorTool=t=>ANCHOR_TOOLS.includes(t);
+S.anchors=[];S.anchorLayer=null;
+const anchorsOf=l=>l.kind==="path"?l.points:CONVERTIBLE.includes(l.kind)?shapeAnchors(l).points:null;
+/* Turns a shape into a path in place: same id, name, transform, fill, outline, visibility and inverted state. */
+const asPath=l=>{if(l.kind==="path"||!CONVERTIBLE.includes(l.kind))return l;const sp=shapeAnchors(l);
+  for(const k of["w","h","rx","ry","sides","radius","points","outer","inner"])delete l[k];l.kind="path";l.points=sp.points;l.closed=sp.closed;toast("Converted to a path");return l};
+function convertToPath(id){const l=S.layers.find(x=>x.id===id);if(!l||!CONVERTIBLE.includes(l.kind))return;pushHistory();asPath(l);compose();a11ySay(`${l.name} is now a path`)}
+const showHandles=i=>S.tool==="convert"||S.anchors.includes(i);
+/* The selected anchor or handle under the pointer: {i, h} with h "in", "out" or null for the anchor itself. */
+const anchorHit=(l,p)=>{const pts=anchorsOf(l);if(!pts)return null;const T=q=>tf(l.transform,q),near=q=>Math.hypot(q.x-p.x,q.y-p.y)<.5;
+  for(let i=pts.length-1;i>=0;i--)if(showHandles(i))for(const h of["out","in"])if(pts[i][h]&&near(T(pts[i][h])))return{i,h};
+  for(let i=pts.length-1;i>=0;i--)if(near(T(pts[i])))return{i,h:null};return null};
+function drawAnchors(l){const pts=anchorsOf(l);if(!pts)return;const T=q=>tf(l.transform,q);
+  pts.forEach((a,i)=>{if(!showHandles(i))return;const A=T(a);for(const h of["in","out"])if(a[h]){const H=T(a[h]);gUI.append(el("line",{x1:A.x,y1:A.y,x2:H.x,y2:H.y,class:"hline"}));gUI.append(el("ellipse",{cx:H.x,cy:H.y,rx:.2,ry:.18,class:"hdot"}))}});
+  // squares at true size on screen: a cell is 4.5 wide by 5 tall, so .44 by .4 cell units
+  pts.forEach((a,i)=>{const A=T(a);gUI.append(el("rect",{x:A.x-.22,y:A.y-.2,width:.44,height:.4,class:"anchor"+(S.anchors.includes(i)?" on":"")}))})}
+/* A pointer delta (card space) as a delta in the layer's space. */
+const localDelta=(l,dx,dy)=>{const a=untf(l.transform,{x:0,y:0}),b=untf(l.transform,{x:dx,y:dy});return{x:b.x-a.x,y:b.y-a.y}};
+function nudgeAnchors(dx,dy){const l=S.layers.find(x=>x.id===S.sel);if(!l||!anchorsOf(l))return;
+  if(!nudgeHist||S.history[S.history.length-1]!==nudgeHist){pushHistory();nudgeHist=S.history[S.history.length-1]}
+  asPath(l);const d=localDelta(l,dx,dy);l.points=l.points.map((q,i)=>S.anchors.includes(i)?moveAnchor(q,d.x,d.y):q);compose()}
+function deleteAnchors(){const l=S.layers.find(x=>x.id===S.sel);const pts=l&&anchorsOf(l);if(!pts)return;
+  const keep=removeAnchors(pts,S.anchors);if(!keep){toast("A path needs at least two points");return}
+  const n=S.anchors.length;pushHistory();asPath(l);l.points=keep;S.anchors=[];compose();a11ySay(n===1?"Point deleted":`${n} points deleted`)}
 function paint(c,d,v){if(c<0||d<0||c>=COLS||d>=ROWS)return;const r=logRow(d);const i=r*COLS+c;if(S.raster[i]===v)return;S.raster[i]=v;if(v)ripple(c,r)}
 function addLayer(l){pushHistory();S.layers.push(l);S.sel=l.id;setTool("select");compose();}
 card.addEventListener("pointerdown",e=>{
   const p=toCard(e);card.setPointerCapture(e.pointerId);
   if(S.tool==="pencil"||S.tool==="eraser"){pushHistory();paint(Math.floor(p.x),Math.floor(p.y),S.tool==="pencil"?1:0);drag={kind:"paint",last:p};compose();return}
-  if(S.tool==="marquee"){const r=marqRect();const cx=Math.floor(p.x),cy=Math.floor(p.y);
-    if(r&&cx>=r.x&&cx<r.x+r.w&&cy>=r.y&&cy<r.y+r.h){pushHistory();drag={kind:"marqmove",last:{x:cx,y:cy}};return}
+  if(isSelTool(S.tool)){const cx=Math.floor(p.x),cy=Math.floor(p.y);
+    // inside the selection: move it (one undo step for the whole drag; Escape puts it back)
+    if(overSel(p)){pushHistory();drag={kind:"marqmove",start:{x:cx,y:cy},dx:0,dy:0,base:new Uint8Array(S.raster),sel0:S.marq,hist:S.history[S.history.length-1]};card.style.cursor="move";card.classList.add("moving");return}
+    if(S.tool==="lasso"){S.marq=null;drag={kind:"lasso",pts:[p]};render();return}
     S.marq={x0:Math.max(0,Math.min(COLS,cx)),y0:Math.max(0,Math.min(ROWS,cy)),x1:Math.max(0,Math.min(COLS,cx)),y1:Math.max(0,Math.min(ROWS,cy))};drag={kind:"marq"};render();return}
-  if(S.tool==="pen"){if(e.detail===2){penFinish(true);return}S.pen.push(snap(p));render();return}
+  // pen: a click places a corner point; dragging before letting go pulls out handles and makes it smooth
+  if(S.tool==="pen"){if(e.detail===2){penFinish(true);return}S.pen.push(snap(p));drag={kind:"pen"};render();return}
+  if(isAnchorTool(S.tool)){let l=S.layers.find(x=>x.id===S.sel),ah=l&&anchorHit(l,p);
+    // a click on another layer selects it (and may land on one of its points straight away)
+    if(!ah){const h=hit(p);if(h&&h.id!==S.sel){S.sel=h.id;S.anchors=[];S.anchorLayer=h.id;l=h;ah=anchorHit(h,p);if(!anchorsOf(h))toast("Type and SVG layers have no anchor points")}}
+    if(ah){pushHistory();const hist=S.history[S.history.length-1];
+      // a handle: a smooth point keeps its handles in line unless Alt is held (or the convert tool is in use)
+      if(ah.h){drag={kind:"handle",id:l.id,i:ah.i,h:ah.h,linked:S.tool==="direct"&&!e.altKey&&isSmooth(anchorsOf(l)[ah.i]),hist,moved:false};return}
+      if(S.tool==="convert"){drag={kind:"convert",id:l.id,i:ah.i,start:p,hist,moved:false};return}
+      if(e.shiftKey)S.anchors=S.anchors.includes(ah.i)?S.anchors.filter(x=>x!==ah.i):[...S.anchors,ah.i];else if(!S.anchors.includes(ah.i))S.anchors=[ah.i];
+      drag={kind:"anchors",id:l.id,start:p,p0:clonePoints(anchorsOf(l)),hist,moved:false};render();return}
+    // anywhere else: drag a box round points; a click selects the layer under it, or nothing
+    drag={kind:"amarq",start:p,last:p,shift:e.shiftKey,onSel:!!S.sel&&hit(p)?.id===S.sel};render();return}
   if(S.tool==="text"){addLayer({...base("Type"),kind:"text",text:"KNIT",size:7,font:"'Barlow Condensed','Arial Narrow',sans-serif",bold:true,transform:{x:snap(p).x,y:snap(p).y,scaleX:1,scaleY:1,rotation:0}});return}
   if(S.tool==="select"){const sel=S.layers.find(l=>l.id===S.sel);
     if(sel){const b=bounds(sel);const near=q=>Math.hypot(q.x-p.x,q.y-p.y)<.9;
@@ -237,11 +322,20 @@ card.addEventListener("pointerdown",e=>{
 function ghost(p){gGhost.innerHTML="";if(!p||!(S.tool==="pencil"||S.tool==="eraser"))return;const c=Math.floor(p.x),r=Math.floor(p.y);if(c<0||r<0||c>=COLS||r>=ROWS)return;gGhost.append(el("circle",{cx:c+.5,cy:r+.5,r:.4,class:"ghost"+(S.tool==="eraser"?" erase":"")}))}
 card.addEventListener("pointermove",e=>{
   const p=toCard(e);hover=p;ghost(p);
-  if(!drag){if(S.pen.length)render();return}
+  if(!drag){if(S.pen.length)render();if(isSelTool(S.tool)&&!pan)card.style.cursor=overSel(p)?"move":"crosshair";return}
   if(drag.kind==="paint"){const st=Math.ceil(Math.hypot(p.x-drag.last.x,p.y-drag.last.y)*2)+1;for(let i=0;i<=st;i++){const t=i/st;paint(Math.floor(drag.last.x+(p.x-drag.last.x)*t),Math.floor(drag.last.y+(p.y-drag.last.y)*t),S.tool==="pencil"?1:0)}drag.last=p;compose();return}
   if(drag.kind==="marq"){S.marq.x1=Math.max(0,Math.min(COLS,Math.ceil(p.x)));S.marq.y1=Math.max(0,Math.min(ROWS,Math.ceil(p.y)));if(S.marq.x1===S.marq.x0)S.marq.x1=S.marq.x0+1;if(S.marq.y1===S.marq.y0)S.marq.y1=S.marq.y0+1;render();return}
-  if(drag.kind==="marqmove"){const cx=Math.floor(p.x),cy=Math.floor(p.y);const dx=cx-drag.last.x,dy=cy-drag.last.y;if(dx||dy){marqShift(dx,dy);drag.last={x:cx,y:cy}}return}
+  if(drag.kind==="marqmove"){const dx=Math.floor(p.x)-drag.start.x,dy=Math.floor(p.y)-drag.start.y;if(dx!==drag.dx||dy!==drag.dy){drag.dx=dx;drag.dy=dy;moveFrom(drag,dx,dy)}return}
+  if(drag.kind==="lasso"){const q=drag.pts[drag.pts.length-1];if(Math.hypot(p.x-q.x,p.y-q.y)>.15){drag.pts.push(p);render()}return}
+  if(drag.kind==="pen"){const a=S.pen[S.pen.length-1];if(!a||(!a.out&&Math.hypot(p.x-a.x,p.y-a.y)<.3))return;S.pen[S.pen.length-1]=makeSmooth(a,p);render();return}
+  if(drag.kind==="amarq"){drag.last=p;render();return}
   const l=S.layers.find(x=>x.id===drag.id);
+  if(!l&&drag.kind!=="shape")return;
+  // anchors move together, by whole half cells like shapes do, worked out from where the drag started
+  if(drag.kind==="anchors"){const d=snap({x:p.x-drag.start.x,y:p.y-drag.start.y});if(!drag.moved&&!d.x&&!d.y)return;
+    asPath(l);const m=localDelta(l,d.x,d.y);l.points=drag.p0.map((q,i)=>S.anchors.includes(i)?moveAnchor(q,m.x,m.y):q);drag.moved=true;compose();return}
+  if(drag.kind==="handle"){asPath(l);l.points[drag.i]=moveHandle(l.points[drag.i],drag.h,untf(l.transform,p),drag.linked);drag.moved=true;compose();return}
+  if(drag.kind==="convert"){if(!drag.moved&&Math.hypot(p.x-drag.start.x,p.y-drag.start.y)<.3)return;asPath(l);l.points[drag.i]=makeSmooth(l.points[drag.i],untf(l.transform,p));drag.moved=true;compose();return}
   if(drag.kind==="move"){const d=snap({x:p.x-drag.start.x,y:p.y-drag.start.y});l.transform.x=drag.t0.x+d.x;l.transform.y=drag.t0.y+d.y;compose();return}
   if(drag.kind==="scale"){const fx=Math.max(.05,(p.x-drag.b0.x)/Math.max(drag.b0.w,.01)),fy=Math.max(.05,(p.y-drag.b0.y)/Math.max(drag.b0.h,.01));const f=e.shiftKey?Math.max(fx,fy):null;l.transform.scaleX=drag.t0.scaleX*(f??fx);l.transform.scaleY=drag.t0.scaleY*(f??fy);compose();return}
   if(drag.kind==="rotate"){const cx=drag.b0.x+drag.b0.w/2,cy=drag.b0.y+drag.b0.h/2;const a0=Math.atan2(drag.start.y-cy,drag.start.x-cx),a1=Math.atan2(p.y-cy,p.x-cx);let deg=drag.t0.rotation+(a1-a0)*180/Math.PI;if(e.shiftKey)deg=Math.round(deg/15)*15;l.transform.rotation=deg;compose();return}
@@ -258,30 +352,61 @@ const endDrag=()=>{
       if(S.tool==="polygon")addLayer({...base("Hexagon"),kind:"polygon",sides:6,radius:Math.min(w,h)/2,transform:tc});
       if(S.tool==="star")addLayer({...base("Star"),kind:"star",points:5,outer:Math.min(w,h)/2,inner:Math.min(w,h)/4.5,transform:tc})}
     render();drawKnitNow();return}
-  drag=null;render();if(wasDrag.kind!=="shape"&&wasDrag.kind!=="marq")drawKnitNow();
+  drag=null;
+  if(wasDrag.kind==="marq"){const r=marqRect();if(r&&(!r.w||!r.h))S.marq=null;a11ySay(S.marq?`${selSize()} selected`:"Deselected")}
+  if(wasDrag.kind==="lasso"){S.marq=lassoSel(wasDrag.pts,COLS,ROWS);a11ySay(S.marq?`${selSize()} selected`:"Deselected")}
+  if(wasDrag.kind==="marqmove"){card.classList.remove("moving");if(!wasDrag.dx&&!wasDrag.dy){if(S.history[S.history.length-1]===wasDrag.hist)S.history.pop()}else a11ySay(`Moved ${moved(wasDrag.dx,wasDrag.dy)}`)}
+  // anchor edits are one undo step per drag; a click that changed nothing leaves no step behind
+  if(["anchors","handle","convert"].includes(wasDrag.kind)){const unstep=()=>{if(S.history[S.history.length-1]===wasDrag.hist)S.history.pop()};
+    if(wasDrag.kind==="convert"&&!wasDrag.moved){const l=S.layers.find(x=>x.id===wasDrag.id),a=l&&anchorsOf(l)?.[wasDrag.i];
+      // Convert Anchor Point, click: a point with handles becomes a corner
+      if(a&&(a.in||a.out)){asPath(l);l.points[wasDrag.i]=makeCorner(l.points[wasDrag.i]);compose();a11ySay("Corner point")}else unstep()}
+    else if(!wasDrag.moved)unstep()}
+  if(wasDrag.kind==="amarq"){const l=S.layers.find(x=>x.id===S.sel),a=wasDrag.start,b=wasDrag.last;
+    if(Math.abs(b.x-a.x)<.2&&Math.abs(b.y-a.y)<.2){if(!wasDrag.onSel){S.sel=hit(a)?.id??null}if(!wasDrag.shift)S.anchors=[]}
+    else if(l&&anchorsOf(l)){const x0=Math.min(a.x,b.x),x1=Math.max(a.x,b.x),y0=Math.min(a.y,b.y),y1=Math.max(a.y,b.y);
+      const inside=anchorsOf(l).map((q,i)=>[i,tf(l.transform,q)]).filter(([,q])=>q.x>=x0&&q.x<=x1&&q.y>=y0&&q.y<=y1).map(([i])=>i);
+      S.anchors=wasDrag.shift?[...new Set([...S.anchors,...inside])]:inside;if(inside.length)a11ySay(`${S.anchors.length} point${S.anchors.length===1?"":"s"} selected`)}}
+  render();if(!["shape","marq","lasso","amarq","pen"].includes(wasDrag.kind))drawKnitNow();
 };
 card.addEventListener("pointerup",endDrag,{signal:sig});card.addEventListener("pointercancel",endDrag,{signal:sig}); // a touch can be cancelled by the system
 card.addEventListener("pointerleave",()=>{hover=null;ghost(null)},{signal:sig});
+let nudgeHist=null; // the history entry the current run of arrow-key nudges started
 function penFinish(closed){if(S.pen.length<2){S.pen=[];render();return}const pts=S.pen;S.pen=[];addLayer({...base("Pen path",{fill:closed&&S.fill,stroke:S.stroke||!closed}),kind:"path",points:pts,closed})}
-const toggleFocus=()=>{if(PHONE.matches){sheetIsOpen()?closeSheet():openSheet();return}document.getElementById("app").classList.toggle("focus");setTimeout(centreCard,460);saveSoon()};
+/* Hide panels (F): on a desktop or tablet everything but the card and this button goes, and the card is refitted to the
+   room it leaves once the panels have slid away; Escape also brings them back. On a phone the button opens the panels sheet. */
+const toggleFocus=()=>{if(PHONE.matches){sheetIsOpen()?closeSheet():openSheet();return}appRoot.classList.toggle("focus");syncFocusBtn();setTimeout(fitZoom,460);saveSoon()};
+const syncFocusBtn=()=>{const b=document.getElementById("focusBtn"),ph=PHONE.matches,on=appRoot.classList.contains("focus"),t=ph?"Panels":on?"Show panels":"Hide panels";
+  b.setAttribute("aria-label",t);b.title=ph?t:`${t} (F)`;if(ph)b.removeAttribute("aria-pressed");else b.setAttribute("aria-pressed",String(on))};
 document.getElementById("focusBtn").onclick=toggleFocus;
 window.addEventListener("keydown",e=>{
+  // Ctrl+S and Ctrl+O (⌘ on a Mac) save and open pattern files, even from a text field, instead of the browser's own
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&(e.key==="s"||e.key==="o"||e.key==="S"||e.key==="O")){e.preventDefault();if(dialogOpen())return;if(e.key.toLowerCase()==="s")savePatternFile();else patternInput.click();return}
   if(e.target.tagName==="INPUT"||e.target.tagName==="SELECT"||e.target.tagName==="TEXTAREA")return;
   if(dialogOpen())return; // the laser and share dialogs are modal: shortcuts for the card behind them wait
   if(e.key==="f"&&!(e.metaKey||e.ctrlKey||e.altKey)){toggleFocus();return}
+  if(e.key==="Escape"&&!PHONE.matches&&appRoot.classList.contains("focus")&&!drag&&!S.pen.length){toggleFocus();return}
+  if(e.key==="Escape"&&drag){if(cancelMove()){e.preventDefault();return}if(drag.kind==="lasso"){drag=null;render();a11ySay("Cancelled");return}}
   if(S.tool==="pen"){if(e.key==="Enter")penFinish(!e.shiftKey);if(e.key==="Escape"){S.pen=[];render()}}
   const mod=e.metaKey||e.ctrlKey,k=e.key.toLowerCase();
-  const map={h:"hand",v:"select",m:"marquee",b:"pencil",e:"eraser",p:"pen",i:"line",r:"rect",o:"ellipse",g:"polygon",s:"star",t:"text"};
-  if(!mod&&!e.altKey&&map[e.key])setTool(map[e.key]);
-  if((e.key==="Delete"||e.key==="Backspace")){if(S.marq)marqOp("clear");else if(S.sel)removeLayer(S.sel)}
+  // M picks the selection tool chosen last; M again (or Shift+M) switches between marquee and lasso
+  if(k==="m"&&!mod&&!e.altKey){const last=S.groupLast.marquee;if(!drag)setTool(isSelTool(S.tool)||e.shiftKey?SEL_TOOLS[(SEL_TOOLS.indexOf(last)+1)%SEL_TOOLS.length]:last);return}
+  if(!mod&&!e.altKey&&toolForKey(e.key)&&!drag)setTool(toolForKey(e.key));
+  if((e.key==="Delete"||e.key==="Backspace")){if(isAnchorTool(S.tool)&&S.sel&&S.anchors.length){e.preventDefault();deleteAnchors()}else if(S.marq)marqOp("clear");else if(S.sel)removeLayer(S.sel)}
   if(mod&&k==="c"){if(S.marq){e.preventDefault();marqOp("copy")}else if(S.sel){e.preventDefault();copyLayer(false)}}
   if(mod&&k==="x"&&S.sel&&!S.marq){e.preventDefault();copyLayer(true)}
-  if(mod&&k==="v"){if(S.tool==="marquee"&&S.clip){e.preventDefault();marqOp("paste")}else if(S.layerClip){e.preventDefault();pasteLayers()}else if(S.clip){e.preventDefault();marqOp("paste")}}
+  if(mod&&k==="v"){if(isSelTool(S.tool)&&S.clip){e.preventDefault();marqOp("paste")}else if(S.layerClip){e.preventDefault();pasteLayers()}else if(S.clip){e.preventDefault();marqOp("paste")}}
   if(mod&&k==="d"&&S.sel){e.preventDefault();duplicateLayer()}
-  if(S.marq&&!S.sel&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();marqShift(e.key==="ArrowLeft"?-1:e.key==="ArrowRight"?1:0,e.key==="ArrowUp"?1:e.key==="ArrowDown"?-1:0);drawKnitNow()}
+  if(S.marq&&!S.sel&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();if(drag)return;
+    // a run of nudges is one undo step: history is only added when something else has been done since the last nudge
+    if(!nudgeHist||S.history[S.history.length-1]!==nudgeHist){pushHistory();nudgeHist=S.history[S.history.length-1]}
+    const dx=e.key==="ArrowLeft"?-1:e.key==="ArrowRight"?1:0,dy=e.key==="ArrowUp"?1:e.key==="ArrowDown"?-1:0;marqShift(dx,dy);drawKnitNow();a11ySay(`Moved ${moved(dx,dy)}`)}
   if(e.key==="l"&&!mod){setLayout(!S.factory);return}
   if(e.key==="+"||e.key==="=")setZoom(S.zoom*1.2);if(e.key==="-")setZoom(S.zoom/1.2);if(e.key==="0")fitZoom();
   if((e.metaKey||e.ctrlKey)&&e.key==="z"){e.preventDefault();undo()}
+  // arrow keys nudge the selected anchor points (Direct Selection) or else the selected layer; a run of nudges is one undo step
+  if(S.sel&&isAnchorTool(S.tool)&&S.anchors.length&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();if(drag)return;const d=e.shiftKey?5:.5;
+    nudgeAnchors(e.key==="ArrowLeft"?-d:e.key==="ArrowRight"?d:0,e.key==="ArrowUp"?d:e.key==="ArrowDown"?-d:0);return}
   if(S.sel&&["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();const l=S.layers.find(x=>x.id===S.sel);const d=e.shiftKey?5:.5;if(e.key==="ArrowLeft")l.transform.x-=d;if(e.key==="ArrowRight")l.transform.x+=d;if(e.key==="ArrowUp")l.transform.y+=d;if(e.key==="ArrowDown")l.transform.y-=d;compose()}
 },{signal:sig});
 
@@ -298,24 +423,70 @@ function duplicateLayer(){const l=S.layers.find(x=>x.id===S.sel);if(!l)return;co
 /* ============ tools rail ============ */
 const ICON={
   hand:'<path d="M8 13V6a1.5 1.5 0 013 0v6m0-7a1.5 1.5 0 013 0v7m0-5a1.5 1.5 0 013 0v8a6 6 0 01-6 6h-1a6 6 0 01-5-3l-3-5a1.5 1.5 0 012.5-1.5L8 13"/>',help:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 015 0c0 1.5-2.5 2-2.5 3.5M12 17h.01"/>',
-  select:'<path d="M5 3l14 8-6 2-3 6z"/>',pencil:'<path d="M4 20l4-1 11-11-3-3L5 16z"/><path d="M13 7l3 3"/>',eraser:'<path d="M3 16l9-9 6 6-7 7H7z"/><path d="M7 20h13"/>',
+  select:'<path d="M5 3l14 8-6 2-3 6z" fill="currentColor"/>',direct:'<path d="M5 3l14 8-6 2-3 6z"/><path d="M15.5 16.5h4v4h-4z" fill="currentColor" stroke-width="1.2"/>',
+  convert:'<path d="M4 20l8-14 8 14"/><path d="M10.5 3.5h3v3h-3z" fill="currentColor" stroke-width="1.2"/>',pencil:'<path d="M4 20l4-1 11-11-3-3L5 16z"/><path d="M13 7l3 3"/>',eraser:'<path d="M3 16l9-9 6 6-7 7H7z"/><path d="M7 20h13"/>',
   pen:'<path d="M12 19l7-7-3-3-7 7v3z"/><path d="M5 5l4 4"/><circle cx="5" cy="5" r="1.5"/>',line:'<path d="M4 20L20 4"/>',rect:'<rect x="4" y="5" width="16" height="14"/>',
   ellipse:'<ellipse cx="12" cy="12" rx="8" ry="6"/>',polygon:'<path d="M12 3l8 5v8l-8 5-8-5V8z"/>',star:'<path d="M12 3l2.6 6 6.4.6-4.8 4.3 1.5 6.3L12 17l-5.7 3.2 1.5-6.3L3 9.6l6.4-.6z"/>',
-  text:'<path d="M5 6h14M12 6v13M9 19h6"/>',marquee:'<path d="M4 4h4M10 4h4M16 4h4M4 20h4M10 20h4M16 20h4M4 8v4M4 14v4M20 8v4M20 14v4" stroke-dasharray="0"/>',upload:'<path d="M12 16V4m0 0L8 8m4-4l4 4M4 16v4h16v-4"/>'
+  text:'<path d="M5 6h14M12 6v13M9 19h6"/>',marquee:'<path d="M4 4h4M10 4h4M16 4h4M4 20h4M10 20h4M16 20h4M4 8v4M4 14v4M20 8v4M20 14v4" stroke-dasharray="0"/>',upload:'<path d="M12 16V4m0 0L8 8m4-4l4 4M4 16v4h16v-4"/>',
+  lasso:'<path d="M8.5 17.4C5.3 16.4 3 14 3 11.3 3 7.3 7 4 12 4s9 3.3 9 7.3-4 7.3-9 7.3c-1.2 0-2.4-.2-3.5-.5"/><path d="M8.5 17.4c-1 1.5-.7 3 .6 4"/>'
 };
-const TOOLS=[["hand","Hand","Drag to move around the card. Space+drag or the middle mouse button pans with any tool."],["select","Select","Click a shape to select it. Drag to move; the corner handle scales (hold Shift for uniform); the stem handle rotates (Shift snaps to 15°). Arrow keys nudge. ⌘C / ⌘X / ⌘V copy, cut and paste shapes; ⌘D duplicates."],["marquee","Marquee","Drag to select a block of hand-punched holes. Drag inside it to move them (edges wrap); arrow keys nudge; Delete clears; ⌘C / ⌘V copy and paste."],["pencil","Pencil","Paint holes by hand. Drag to draw."],["eraser","Eraser","Erase hand-painted holes."],
-  ["pen","Pen","Click to place points. Double-click or Enter closes the shape, Shift+Enter leaves it open, Esc cancels."],["line","Line","Drag a straight line."],["rect","Rect","Drag a box."],["ellipse","Ellipse","Drag a box; the ellipse fits inside."],["polygon","Poly","Drag a box; set the sides in the layer panel."],["star","Star","Drag a box; set the points and inner radius in the layer panel."],["text","Type","Click to place type, then edit it in the layer panel."]];
+const TOOLS=[["hand","Hand","Drag to move around the card. Space+drag or the middle mouse button pans with any tool."],["select","Select","Click a shape to select it. Drag to move; the corner handle scales (hold Shift for uniform); the stem handle rotates (Shift snaps to 15°). Arrow keys nudge. Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste shapes; Ctrl+D duplicates."],["direct","Direct select","Click a shape to show its anchor points. Drag a point to move it; Shift+click adds points to the selection, or drag a box round them. Drag a handle to reshape a curve; Alt+drag moves one handle on its own. Arrow keys nudge, Delete removes a point. A rectangle, ellipse, polygon or star becomes a path when you first change one of its points."],["marquee","Marquee","Drag a box round holes. Drag inside to move; Esc cancels. Ctrl+C / Ctrl+V copy and paste."],["lasso","Lasso","Draw round holes. Drag inside to move; Esc cancels. Ctrl+C / Ctrl+V copy and paste."],["pencil","Pencil","Paint holes by hand. Drag to draw."],["eraser","Eraser","Erase hand-painted holes."],
+  ["pen","Pen","Click to place a corner point; drag as you place one to make it smooth. Double-click or Enter closes the shape, Shift+Enter leaves it open, Esc cancels."],["convert","Convert point","Click a smooth point to make it a corner. Drag from a corner point to pull out smooth handles. Drag a handle to move it on its own."],["line","Line","Drag a straight line."],["rect","Rect","Drag a box."],["ellipse","Ellipse","Drag a box; the ellipse fits inside."],["polygon","Poly","Drag a box; set the sides in the layer panel."],["star","Star","Drag a box; set the points and inner radius in the layer panel."],["text","Type","Click to place type, then edit it in the layer panel."]];
 /* Phone: the rail is a grid along the bottom, so tools are 44px targets and the hover labels go. */
 const TOOL_CLS="tool phone:h-11 phone:w-auto phone:min-w-11 phone:rounded-xl phone:[&_small]:hidden phone:[&_svg]:size-[21px]";
 const rail=document.getElementById("rail");
-for(const[id,label,hint]of TOOLS){const b=document.createElement("button");b.className=TOOL_CLS;b.dataset.tool=id;b.setAttribute("aria-label",label);b.innerHTML=`<svg viewBox="0 0 24 24">${ICON[id]}</svg><small>${label}</small>`;b.title=hint+` (${Object.entries({h:"hand",v:"select",m:"marquee",b:"pencil",e:"eraser",p:"pen",i:"line",r:"rect",o:"ellipse",g:"polygon",s:"star",t:"text"}).find(x=>x[1]===id)[0].toUpperCase()})`;b.onclick=()=>setTool(id);rail.append(b)}
+/* Single-key shortcuts are in ./keys.ts (TOOL_KEYS); M picks the marquee or lasso, whichever was used last. */
+const keyOf=id=>isSelTool(id)?"M":keys(toolKeyLabel(id)||"");
+const dressTool=(b,id)=>{const[,label,hint]=TOOLS.find(x=>x[0]===id);b.dataset.tool=id;b.setAttribute("aria-label",label);b.innerHTML=`<svg viewBox="0 0 24 24">${ICON[id]}</svg><small>${label}</small>`;b.title=(isSelTool(id)?label:keys(hint))+` (${keyOf(id)})`};
+/* Tools that share a rail button, Illustrator style: Select and Direct select, Marquee and Lasso, Pen and Convert point.
+   The button shows whichever of its tools was chosen last; its flyout (the corner triangle, a long press or a right-click)
+   offers all of them, as a menu of radio items. */
+const GROUPS=[["select","direct"],["marquee","lasso"],["pen","convert"]],GROUP_NAMES={select:"Selection arrows",marquee:"Selection tools",pen:"Pen tools"};
+const groupOf=id=>GROUPS.find(g=>g.includes(id));
+S.groupLast={};for(const g of GROUPS)S.groupLast[g[0]]=g[0];
+const flys=[]; // {g, btn, trig, fly} for each group
+const flyItems=f=>[...f.fly.querySelectorAll("[data-sel]")];
+/* Beside the rail on a desktop or a phone on its side; above it when the rail runs along the bottom. */
+const openFly=f=>{if(!f.fly.hidden)return;closeFlys();const r=f.btn.getBoundingClientRect();f.fly.hidden=false;const fw=f.fly.offsetWidth,fh=f.fly.offsetHeight;
+  const below=PHONE.matches&&!LOW.matches,x=below?r.left:r.right+8,y=below?r.top-8-fh:r.top;
+  f.fly.style.left=Math.max(8,Math.min(innerWidth-fw-8,x))+"px";f.fly.style.top=Math.max(8,Math.min(innerHeight-fh-8,y))+"px";
+  f.trig.setAttribute("aria-expanded","true");const last=S.groupLast[f.g[0]];flyItems(f).forEach(b=>b.setAttribute("aria-checked",String(b.dataset.sel===last)));
+  (flyItems(f).find(b=>b.dataset.sel===last)||flyItems(f)[0]).focus({preventScroll:true})};
+const closeFly=(f,back)=>{if(f.fly.hidden)return;const had=f.fly.contains(document.activeElement);f.fly.hidden=true;f.trig.setAttribute("aria-expanded","false");if(back&&had)(back===true?f.btn:back).focus({preventScroll:true})};
+const closeFlys=()=>flys.forEach(f=>closeFly(f,false));
+function toolGroup(g,b){
+  const name=GROUP_NAMES[g[0]],flyId=g[0]==="marquee"?"selFly":g[0]+"Fly";
+  b.classList.add("phone:flex-1");const grp=document.createElement("div");grp.className="toolgrp";
+  const trig=document.createElement("button");trig.className="flytrig";trig.setAttribute("aria-label",name);trig.setAttribute("aria-haspopup","menu");trig.setAttribute("aria-expanded","false");trig.setAttribute("aria-controls",flyId);trig.title=name;trig.innerHTML='<svg viewBox="0 0 6 6" aria-hidden="true"><path d="M6 0v6H0z"/></svg>';
+  grp.append(b,trig);rail.append(grp);
+  const fly=document.createElement("div");fly.id=flyId;fly.className="flyout";fly.setAttribute("role","menu");fly.setAttribute("aria-label",name);fly.hidden=true;
+  const f={g,btn:b,trig,fly};flys.push(f);
+  for(const id of g){const[,label]=TOOLS.find(x=>x[0]===id);const it=document.createElement("button");it.dataset.sel=id;it.setAttribute("role","menuitemradio");it.setAttribute("aria-checked","false");it.tabIndex=-1;it.innerHTML=`<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[id]}</svg><span>${label}</span><kbd aria-hidden="true">${keyOf(id)}</kbd>`;it.onclick=()=>{closeFly(f,true);setTool(id)};fly.append(it)}
+  appRoot.append(fly);
+  trig.onclick=()=>fly.hidden?openFly(f):closeFly(f,trig);
+  let pressT=null,pressed=false;const unpress=()=>{clearTimeout(pressT);pressT=null};
+  b.addEventListener("pointerdown",e=>{pressed=false;if(e.button)return;unpress();pressT=setTimeout(()=>{pressT=null;pressed=true;openFly(f)},450)},{signal:sig});
+  for(const t of["pointerup","pointerleave","pointercancel"])b.addEventListener(t,unpress,{signal:sig});
+  b.addEventListener("contextmenu",e=>{e.preventDefault();unpress();openFly(f)},{signal:sig});
+  b.onclick=()=>{if(pressed){pressed=false;return}setTool(b.dataset.tool)};
+  // the menu keeps its keys to itself, so the card's shortcuts (M, L, arrows) do not fire behind it
+  fly.addEventListener("keydown",e=>{const its=flyItems(f),i=its.indexOf(document.activeElement);e.stopPropagation();
+    if(e.key==="ArrowDown"||e.key==="ArrowRight"){e.preventDefault();its[(i+1)%its.length].focus()}
+    else if(e.key==="ArrowUp"||e.key==="ArrowLeft"){e.preventDefault();its[(i-1+its.length)%its.length].focus()}
+    else if(e.key==="Home"||e.key==="End"){e.preventDefault();its[e.key==="Home"?0:its.length-1].focus()}
+    else if(e.key==="Escape"||e.key==="Tab"){e.preventDefault();closeFly(f,trig)}},{signal:sig});
+}
+for(const[id]of TOOLS){const g=groupOf(id);if(g&&g[0]!==id)continue;const b=document.createElement("button");b.className=TOOL_CLS;dressTool(b,id);
+  if(g)toolGroup(g,b);else{b.onclick=()=>setTool(id);rail.append(b)}}
+document.addEventListener("pointerdown",e=>{for(const f of flys)if(!f.fly.hidden&&!f.fly.contains(e.target)&&!f.trig.contains(e.target)&&!f.btn.contains(e.target))closeFly(f,false)},{capture:true,signal:sig});
+window.addEventListener("resize",closeFlys,{signal:sig});
 const railRule=document.createElement("hr");railRule.className="phone:hidden";rail.append(railRule);
 const up=document.createElement("button");up.className=TOOL_CLS+" yellow";up.setAttribute("aria-label","Upload SVG");up.innerHTML=`<svg viewBox="0 0 24 24">${ICON.upload}</svg><small>SVG</small>`;up.title="Upload a vector file";up.onclick=()=>document.getElementById("svgfile").click();rail.append(up);
 const hb=document.createElement("button");hb.className=TOOL_CLS;hb.setAttribute("aria-label","Show tips");hb.innerHTML=`<svg viewBox="0 0 24 24">${ICON.help}</svg><small>Show tips</small>`;hb.onclick=()=>setHint(true);rail.append(hb);
 const setHint=on=>{document.getElementById("hint").classList.toggle("off",!on);hb.classList.toggle("hidden",on);try{localStorage.setItem("pcs-hint",on?"1":"0")}catch{}};
 document.getElementById("hintClose").onclick=()=>setHint(false);
 try{setHint(localStorage.getItem("pcs-hint")!=="0")}catch{setHint(true)}
-const setTool=t=>{if(S.factory&&!["pencil","eraser","hand"].includes(t)){setLayout(false);toast("Back to design layout to use that tool")}S.tool=t;S.pen=[];if(t!=="marquee")S.marq=null;document.querySelectorAll(".tool[data-tool]").forEach(b=>{const on=b.dataset.tool===t;b.classList.toggle("on",on);b.setAttribute("aria-pressed",on)});const T=TOOLS.find(x=>x[0]===t);document.getElementById("hintText").innerHTML=`<b class="font-medium text-brand-blue">${T[1]}</b> &nbsp; ${T[2]}`;card.style.cursor=t==="hand"?"grab":t==="select"?"default":t==="pencil"||t==="eraser"?"none":"crosshair";stage.classList.toggle("hand",t==="hand");ghost(hover);render()};
+const setTool=t=>{if(S.factory&&!["pencil","eraser","hand"].includes(t)){setLayout(false);toast("Back to design layout to use that tool")}S.tool=t;S.pen=[];if(!isSelTool(t))S.marq=null;if(!isAnchorTool(t))S.anchors=[];const g=groupOf(t);if(g){S.groupLast[g[0]]=t;const f=flys.find(x=>x.g===g);if(f.btn.dataset.tool!==t)dressTool(f.btn,t)}closeFlys();document.querySelectorAll(".tool[data-tool]").forEach(b=>{const on=b.dataset.tool===t;b.classList.toggle("on",on);b.setAttribute("aria-pressed",on)});const T=TOOLS.find(x=>x[0]===t);document.getElementById("hintText").innerHTML=`<b class="font-medium text-brand-blue">${T[1]}</b> &nbsp; ${keys(T[2])}`;card.style.cursor=t==="hand"?"grab":t==="select"||isAnchorTool(t)?"default":t==="pencil"||t==="eraser"?"none":"crosshair";stage.classList.toggle("hand",t==="hand");ghost(hover);render()};
 
 /* ============ panning ============ */
 let pan=null,spaceDown=false;
@@ -370,18 +541,25 @@ document.getElementById("svgfile").addEventListener("change",async e=>{
 },{signal:sig});
 
 /* ============ layers panel ============ */
+const INVERT_ICON='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5a7.5 7.5 0 010 15z" fill="currentColor"/></svg>';
 const renderLayers=()=>{
-  const list=document.getElementById("layerList");list.innerHTML="";
+  const list=document.getElementById("layerList");
+  // the list is rebuilt on every change: note which row control had focus, so keyboard users stay on it
+  const a=document.activeElement,row=a&&list.contains(a)?a.closest(".layer"):null,back=row&&{id:row.dataset.id,act:a.dataset.act};
+  list.innerHTML="";
   if(!S.layers.length){list.innerHTML='<div class="layer empty">No vector layers yet. Hand-painted holes sit underneath every layer.</div>'}
-  [...S.layers].reverse().forEach(l=>{const d=document.createElement("div");d.className="layer"+(l.id===S.sel?" sel":"");
-    d.innerHTML=`<label class="contents phone:grid phone:size-11 phone:flex-none phone:place-items-center"><input type="checkbox" ${l.visible?"checked":""} title="Visible" aria-label="Visible"></label><button class="nm"></button><button title="Up">↑</button><button title="Down">↓</button><button title="Delete">×</button>`;
+  [...S.layers].reverse().forEach(l=>{const d=document.createElement("div");d.className="layer"+(l.id===S.sel?" sel":"")+(l.inverted?" inv":"");d.dataset.id=l.id;
+    d.innerHTML=`<label class="contents phone:grid phone:size-11 phone:flex-none phone:place-items-center"><input type="checkbox" data-act="vis" ${l.visible?"checked":""} title="Visible" aria-label="Visible"></label><button class="nm" data-act="nm"></button><button class="ic" data-act="inv" aria-label="Invert" aria-pressed="${!!l.inverted}" title="Invert: this layer clears holes instead of punching them">${INVERT_ICON}</button><button class="ic" data-act="up" title="Up" aria-label="Move up">↑</button><button class="ic" data-act="down" title="Down" aria-label="Move down">↓</button><button class="ic" data-act="del" title="Delete" aria-label="Delete">×</button>`;
     d.querySelector(".nm").textContent=l.name;
     d.querySelector("input").onchange=e=>{l.visible=e.target.checked;compose()};
-    d.querySelector(".nm").onclick=()=>{S.sel=l.id;render()};
-    const bs=d.querySelectorAll("button");bs[1].onclick=()=>moveLayer(l.id,1);bs[2].onclick=()=>moveLayer(l.id,-1);bs[3].onclick=()=>removeLayer(l.id);
+    const on=(act,fn)=>d.querySelector(`[data-act=${act}]`).onclick=fn;
+    on("nm",()=>{S.sel=l.id;render()});on("inv",()=>toggleInvert(l.id));on("up",()=>moveLayer(l.id,1));on("down",()=>moveLayer(l.id,-1));on("del",()=>removeLayer(l.id));
     list.append(d)});
+  if(back)list.querySelector(`.layer[data-id="${CSS.escape(back.id)}"] [data-act=${back.act}]`)?.focus({preventScroll:true});
   renderProps();
 };
+/* Inverted layers clear the holes they cover (pencil holes and holes from layers below) instead of punching them. */
+function toggleInvert(id){const l=S.layers.find(x=>x.id===id);if(!l)return;pushHistory();if(l.inverted)delete l.inverted;else l.inverted=true;compose();a11ySay(`${l.name}: ${l.inverted?"inverted, clears holes":"normal, punches holes"}`)}
 function moveLayer(id,dir){const i=S.layers.findIndex(l=>l.id===id),j=i+dir;if(i<0||j<0||j>=S.layers.length)return;[S.layers[i],S.layers[j]]=[S.layers[j],S.layers[i]];compose()}
 function removeLayer(id){pushHistory();S.layers=S.layers.filter(l=>l.id!==id);if(S.sel===id)S.sel=null;compose()}
 function num(label,val,on,step=.5,full=false){const w=document.createElement("label");w.className="f"+(full?" full":"");w.innerHTML=`${label}<input type="number" step="${step}">`;const i=w.querySelector("input");i.value=+(+val).toFixed(2);i.onchange=()=>on(parseFloat(i.value)||0);return w}
@@ -392,7 +570,7 @@ function renderProps(){
   box.innerHTML="";box.dataset.sel=l?l.id:"";if(!l)return;
   const p=document.createElement("div");p.className="props";
   const nm=document.createElement("label");nm.className="f full";nm.innerHTML="Name<input>";nm.querySelector("input").value=l.name;nm.querySelector("input").onchange=e=>{l.name=e.target.value;renderLayers()};p.append(nm);
-  const st=document.createElement("div");st.className="full row";st.innerHTML=`<button class="chip ${l.fill?"on":""}">Fill</button><button class="chip ${l.stroke?"on":""}">Outline</button>`;const cb=st.querySelectorAll("button");cb[0].onclick=()=>{l.fill=!l.fill;compose()};cb[1].onclick=()=>{l.stroke=!l.stroke;compose()};p.append(st);
+  const st=document.createElement("div");st.className="full row";st.innerHTML=`<button class="chip ${l.fill?"on":""}">Fill</button><button class="chip ${l.stroke?"on":""}">Outline</button><button class="chip ${l.inverted?"on":""}" aria-pressed="${!!l.inverted}" title="This layer clears holes instead of punching them">Invert</button>`;const cb=st.querySelectorAll("button");cb[0].onclick=()=>{l.fill=!l.fill;compose()};cb[1].onclick=()=>{l.stroke=!l.stroke;compose()};cb[2].onclick=()=>{toggleInvert(l.id);box.querySelector(".props .row .chip:nth-child(3)")?.focus({preventScroll:true})};p.append(st);
   p.append(num("Outline width",l.strokeWidth,v=>{l.strokeWidth=v;compose()}));
   if(l.kind==="rect"){p.append(num("Width",l.w,v=>{l.w=v;compose()}),num("Height",l.h,v=>{l.h=v;compose()}))}
   if(l.kind==="ellipse"){p.append(num("Radius X",l.rx,v=>{l.rx=v;compose()}),num("Radius Y",l.ry,v=>{l.ry=v;compose()}))}
@@ -408,7 +586,10 @@ function renderProps(){
   p.append(num("X (stitches)",T.x,v=>{T.x=v;compose()}),num("Y (rows)",T.y,v=>{T.y=v;compose()}),num("Scale X",T.scaleX,v=>{T.scaleX=v;compose()},.1),num("Scale Y",T.scaleY,v=>{T.scaleY=v;compose()},.1),num("Rotation °",T.rotation,v=>{T.rotation=v;compose()},5));
   const fl=document.createElement("div");fl.className="full row";fl.innerHTML=`<button class="chip">Flip H</button><button class="chip">Flip V</button><button class="chip">Reset</button><button class="chip">Duplicate</button><button class="chip">Copy</button><button class="chip">Paste</button>`;const fb=fl.querySelectorAll("button");
   fb[0].onclick=()=>{T.scaleX=-T.scaleX;compose()};fb[1].onclick=()=>{T.scaleY=-T.scaleY;compose()};fb[2].onclick=()=>{T.rotation=0;T.scaleX=Math.abs(T.scaleX);T.scaleY=Math.abs(T.scaleY);compose()};
-  fb[3].onclick=duplicateLayer;fb[4].onclick=()=>copyLayer(false);fb[5].onclick=pasteLayers;p.append(fl);
+  fb[3].onclick=duplicateLayer;fb[4].onclick=()=>copyLayer(false);fb[5].onclick=pasteLayers;
+  // shapes can become editable paths (Direct select and Convert point then work on their anchors)
+  if(CONVERTIBLE.includes(l.kind)){const cv=document.createElement("button");cv.className="chip";cv.textContent="Convert to path";cv.title="Turn this shape into a path with editable anchor points";cv.onclick=()=>convertToPath(l.id);fl.append(cv)}
+  p.append(fl);
   box.append(p);
 }
 
@@ -518,7 +699,10 @@ document.getElementById("sw").oninput=e=>{S.sw=+e.target.value||1;saveSoon()};
 document.querySelectorAll("[data-side]").forEach(b=>b.onclick=()=>{const s=b.dataset.side;S.tiling[s]=!S.tiling[s];b.classList.toggle("on",S.tiling[s]);compose()});
 document.getElementById("title").oninput=e=>{S.title=e.target.value;saveSoon()};
 document.getElementById("undoBtn").onclick=undo;
-function undo(){const h=S.history.pop();if(!h)return;if(h.rows&&h.rows!==ROWS)applyRows(h.rows);S.raster=h.raster;S.layers=h.layers;S.sel=null;S.marq=null;compose();toast("Undone")}
+function undo(){const h=S.history.pop();if(!h)return;if(h.rows&&h.rows!==ROWS)applyRows(h.rows);S.raster=h.raster;S.layers=h.layers;S.sel=null;S.marq=null;S.anchors=[];
+  // undoing an Open also puts back what the file replaced besides the card: title, repeat sides, preview and spec
+  if(h.doc){const d=h.doc;S.title=d.title;document.getElementById("title").value=d.title;S.tiling=d.tiling;document.querySelectorAll("[data-side]").forEach(b=>b.classList.toggle("on",!!S.tiling[b.dataset.side]));applyPrefs({knit:d.knit});Object.assign(SPEC,d.spec);saveSpec();buildSpec();buildCard();cardNote()}
+  compose();toast("Undone")}
 document.getElementById("flattenBtn").onclick=()=>{pushHistory();S.raster=new Uint8Array(S.composite);S.layers=[];S.sel=null;compose();toast("Layers flattened into holes")};
 document.getElementById("clearBtn").onclick=()=>{pushHistory();S.raster=newGrid();S.layers=[];S.sel=null;compose();toast("Card cleared")};
 
@@ -770,7 +954,36 @@ const drawPresetThumbs=()=>PRESETS.forEach((p,i)=>{const k=PRESET_PX,x=presetThu
 /* docId is the library document this editor saves to: the pattern it was opened from, or the one its first save created.
    It belongs to this mount, so a later visit to the editor can never save over it. window.DME_DOC_ID mirrors it for checks. */
 let docId=null;
-if(window.DME_SERVER){const lb=document.getElementById("libBtn");lb.hidden=false;lb.onclick=async()=>{lb.disabled=true;try{const r=await fetch("/api/patterns",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:docId||undefined,title:S.title,rows:ROWS,raster:Array.from(S.raster).join(""),layers:S.layers,tiling:S.tiling,knit:S.knit,spec:SPEC})});const j=await r.json().catch(()=>({}));if(dead)return;if(r.ok){docId=j.id;window.DME_DOC_ID=j.id;toast("Saved to library")}else toast(j.error||"Couldn’t save")}catch{if(dead)return;toast("Couldn’t reach the server")}lb.disabled=false}}
+if(window.DME_SERVER&&window.DME_LIBRARY){const lb=document.getElementById("libBtn");lb.hidden=false;lb.onclick=async()=>{lb.disabled=true;try{const r=await fetch("/api/patterns",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:docId||undefined,title:S.title,rows:ROWS,raster:Array.from(S.raster).join(""),layers:S.layers,tiling:S.tiling,knit:S.knit,spec:SPEC})});const j=await r.json().catch(()=>({}));if(dead)return;if(r.ok){docId=j.id;window.DME_DOC_ID=j.id;toast("Saved to library")}else toast(j.error||"Couldn’t save")}catch{if(dead)return;toast("Couldn’t reach the server")}lb.disabled=false}}
+
+/* ============ pattern files: Save downloads the pattern as JSON, Open reads one back (nothing leaves the browser) ============ */
+/* The file format and its checks are in src/lib/pattern-file.ts, shared with the library's. Open is one undo step for the
+   card (rows, holes and layers), like loading a factory card; the autosave below then keeps it. */
+function savePatternFile(){const text=serialisePattern({title:S.title,rows:ROWS,raster:Array.from(S.raster).join(""),layers:S.layers,tiling:S.tiling,knit:S.knit,spec:SPEC});
+  anchorDownload(patternFileName(S.title),text,"application/json");toast("Saved");a11ySay("Saved")}
+const SPEC_KEEP=["cols","rows"]; // a file's rows come from the pattern; the stitch count is the machine's
+async function openPatternFile(f){
+  if(!f)return;if(f.size>MAX_FILE_BYTES){toast("That file is too large to be a pattern.");return}
+  let text="";try{text=await f.text()}catch{toast("Couldn’t read that file.");return}
+  if(dead)return;const res=parsePatternFile(text);if(!res.ok){toast(res.error);a11ySay(res.error);return}
+  const p=res.pattern;pushHistory();S.history[S.history.length-1].doc={title:S.title,tiling:{...S.tiling},knit:{...S.knit},spec:{...SPEC}};applyRows(p.rows);S.raster=Uint8Array.from(p.raster,Number);S.layers=p.layers;S.sel=null;S.marq=null;S.pen=[];
+  S.tiling=p.tiling;document.querySelectorAll("[data-side]").forEach(b=>b.classList.toggle("on",!!S.tiling[b.dataset.side]));
+  S.title=p.title;document.getElementById("title").value=S.title;if(Object.keys(p.knit).length)applyPrefs({knit:p.knit});
+  // the card spec (laser measurements) comes too, but only from a file made for the same card
+  let note="Opened";const sp=p.spec;
+  if(Object.keys(sp).some(k=>k!=="grid")){if((sp.name??SPEC.name)===SPEC.name&&(sp.cols??COLS)===COLS){for(const k in sp)if(!SPEC_KEEP.includes(k))SPEC[k]=sp[k];saveSpec();buildSpec();buildCard();cardNote()}else note=`Opened. Card spec kept (the file is for a ${sp.name||"different card"})`}
+  document.querySelectorAll(".preset").forEach(b=>b.classList.remove("on"));
+  compose();fitZoom();drawKnitNow();toast(note);a11ySay(`${note}: ${S.title}`)}
+document.getElementById("saveBtn").onclick=savePatternFile;
+const patternInput=document.getElementById("patternfile");
+document.getElementById("openBtn").onclick=()=>patternInput.click();
+patternInput.addEventListener("change",e=>{const f=e.target.files[0];e.target.value="";openPatternFile(f)},{signal:sig});
+document.getElementById("saveBtn").title=keys("Download this pattern as a file (Ctrl+S)");document.getElementById("openBtn").title=keys("Open a pattern file (Ctrl+O)");
+// a pattern file dropped anywhere on the stage opens too
+const hasFiles=e=>[...(e.dataTransfer?.types||[])].includes("Files");
+stage.addEventListener("dragover",e=>{if(!hasFiles(e))return;e.preventDefault();e.dataTransfer.dropEffect="copy"},{signal:sig});
+stage.addEventListener("drop",e=>{if(!hasFiles(e))return;e.preventDefault();if(dialogOpen())return;const f=e.dataTransfer.files[0];
+  if(f&&!/\.json$/i.test(f.name)&&f.type!=="application/json"){toast("That isn’t a pattern file.");return}openPatternFile(f)},{signal:sig});
 
 /* ============ persistence (this browser only) ============ */
 const LS="pcs-v1";
@@ -803,7 +1016,9 @@ function a11yRender(){
   const k=a11yCursor();let kb=true;try{kb=card.matches(":focus-visible")}catch{}if(k.on&&kb)gUI.append(el("rect",{x:k.c,y:k.d,width:1,height:1,class:"kcursor"}));
 }
 card.addEventListener("focus",()=>{a11yCursor().on=true;render();let kb=true;try{kb=card.matches(":focus-visible")}catch{}if(kb)a11ySay(a11yCell())},{signal:sig});
-card.addEventListener("blur",()=>{a11yCursor().on=false;render()},{signal:sig});
+/* Leaving the card only hides the keyboard cursor. A full render here would rebuild the layers list and properties while
+   a button in them is being pressed (the press moves focus off the card), so the click would land on a removed button. */
+card.addEventListener("blur",()=>{a11yCursor().on=false;gUI.querySelectorAll(".kcursor").forEach(n=>n.remove())},{signal:sig});
 card.addEventListener("keydown",e=>{
   if(e.metaKey||e.ctrlKey||e.altKey)return;
   const k=a11yCursor();
@@ -838,7 +1053,7 @@ document.getElementById("sheetClose").onclick=()=>closeSheet();scrim.onclick=()=
 document.getElementById("laserBtn").addEventListener("click",()=>{if(!sheetIsOpen())return;laserDlg.opener=sheet.opener;closeSheet(false);document.getElementById("closeModal").focus({preventScroll:true})},{signal:sig});
 /* Crossing the phone breakpoint: the panels button changes job, and neither layout keeps the other's state. */
 const syncBreakpoint=()=>{const ph=PHONE.matches;if(ph)document.getElementById("app").classList.remove("focus");else closeSheet(false);
-  focusBtn.title=ph?"Panels":"Hide panels (F)";if(ph)focusBtn.setAttribute("aria-expanded",String(sheetIsOpen()));else focusBtn.removeAttribute("aria-expanded")};
+  syncFocusBtn();if(ph)focusBtn.setAttribute("aria-expanded",String(sheetIsOpen()));else focusBtn.removeAttribute("aria-expanded")};
 const refit=()=>{syncBreakpoint();fitZoom();requestAnimationFrame(()=>{if(knitStale)drawKnitNow();else applyFz(true)})};
 TABLET.addEventListener("change",refit,{signal:sig});PHONE.addEventListener("change",refit,{signal:sig});LOW.addEventListener("change",refit,{signal:sig});
 // turning the phone refits the card; the on-screen keyboard (height only) does not
@@ -864,7 +1079,7 @@ stage.addEventListener("pointerdown",e=>{
   if(touches.size===1){beforeTouch={top:S.history[S.history.length-1],pen:S.pen.length,sel:S.sel,marq:S.marq&&{...S.marq},tool:S.tool};return}
   e.stopPropagation();e.preventDefault();
   if(touches.size>2||pinch)return;
-  drag=null;if(pan){card.style.cursor=pan.cur;pan=null;stage.classList.remove("panning")}
+  drag=null;card.classList.remove("moving");if(pan){card.style.cursor=pan.cur;pan=null;stage.classList.remove("panning")}
   if(beforeTouch){const b=beforeTouch;beforeTouch=null;
     if(S.history[S.history.length-1]!==b.top){const h=S.history.pop();S.raster=h.raster;S.layers=h.layers}
     S.sel=b.sel;S.marq=b.marq;if(S.tool!==b.tool)setTool(b.tool);S.pen.length=Math.min(S.pen.length,b.pen);compose()}
@@ -924,9 +1139,9 @@ const resetDom=()=>{
   shell.querySelectorAll("*").forEach(n=>{n.onclick=null;n.onchange=null;n.oninput=null});
   shell.querySelectorAll("input").forEach(i=>{if(i.type==="checkbox")i.checked=i.defaultChecked;else if(i.type!=="file")i.value=i.defaultValue});
   appRoot.classList.remove("focus");side.classList.remove("open");side.removeAttribute("role");side.removeAttribute("aria-modal");side.dataset.sheet="fabric";scrim.classList.remove("on");
-  modal.classList.remove("open");shareModal.classList.remove("open");q("marqbar").classList.remove("on");penbar.classList.remove("on");stage.classList.remove("hand","panning");
-  q("toast").classList.remove("show");q("hint").classList.remove("off");q("fabric").classList.remove("knit");delete q("props").dataset.sel;
-  focusBtn.title="Hide panels (F)";focusBtn.removeAttribute("aria-expanded");
+  modal.classList.remove("open");shareModal.classList.remove("open");q("marqbar").classList.remove("on");penbar.classList.remove("on");stage.classList.remove("hand","panning");card.classList.remove("moving");
+  appRoot.querySelectorAll(".flyout").forEach(n=>n.remove());q("toast").classList.remove("show");q("hint").classList.remove("off");q("fabric").classList.remove("knit");delete q("props").dataset.sel;
+  focusBtn.title="Hide panels (F)";focusBtn.setAttribute("aria-label","Hide panels");focusBtn.removeAttribute("aria-expanded");focusBtn.removeAttribute("aria-pressed");
   q("libBtn").hidden=true;q("libBtn").disabled=false;q("dlBtn").classList.add("hidden");q("tgMore").hidden=true;q("emailBox").hidden=true;
   shell.querySelectorAll("#tech [data-t]").forEach(b=>b.classList.toggle("on",b.dataset.t==="fairisle"));
   q("fillChip").classList.add("on");q("strokeChip").classList.remove("on");shell.querySelectorAll("[data-side]").forEach(b=>b.classList.add("on"));
@@ -944,7 +1159,7 @@ const teardown=()=>{
   for(const id of timers)window.clearTimeout(id);for(const id of frames)window.cancelAnimationFrame(id);for(const id of idles)window.cancelIdleCallback?.(id);
   timers.clear();frames.clear();idles.clear();overlays.length=0;
   try{resetDom()}catch{} // the shell may already have been removed from the page
-  delete window.DME_INITIAL;delete window.DME_DOC_ID;delete window.DME_SERVER;
+  delete window.DME_INITIAL;delete window.DME_DOC_ID;delete window.DME_SERVER;delete window.DME_LIBRARY;
   if(live&&live.teardown===teardown)live=null;
 };
 live={root:appRoot,teardown};

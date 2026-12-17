@@ -71,7 +71,7 @@ const openPage = async (viewport) => {
 
 const editorState = (page) =>
   page.evaluate(() => ({
-    tools: document.querySelectorAll("#rail button").length,
+    tools: document.querySelectorAll("#rail .tool").length,
     presets: document.querySelectorAll("#presets .preset").length,
     swatches: document.querySelectorAll("#swatches .sw").length,
     cardNodes: document.querySelectorAll("#card *").length,
@@ -80,7 +80,7 @@ const editorState = (page) =>
     focusMode: document.getElementById("app")?.classList.contains("focus"),
     docId: window.DME_DOC_ID ?? null,
   }));
-const editorReady = (page) => page.waitForFunction(() => document.querySelectorAll("#rail button").length >= 14 && Number(document.getElementById("stHoles")?.textContent) > 0, { timeout: 15000 });
+const editorReady = (page) => page.waitForFunction(() => document.querySelectorAll("#rail .tool").length >= 14 && Number(document.getElementById("stHoles")?.textContent) > 0, { timeout: 15000 });
 // the card is an SVG element, which puppeteer's own focus() refuses
 const focus = (page, id) => page.evaluate((i) => document.getElementById(i).focus(), id);
 const clickLink = async (page, text) => {
@@ -272,7 +272,7 @@ const patterns = async ([a, b]) => {
   const open = async (id, how) => {
     if (how === "load") await page.goto(`${base}/patterns/${id}`, { waitUntil: "networkidle0" });
     else await page.evaluate((p) => window.next.router.push(p), `/patterns/${id}`);
-    await page.waitForFunction((want) => window.DME_DOC_ID === want && document.querySelectorAll("#rail button").length >= 14, { timeout: 15000 }, id);
+    await page.waitForFunction((want) => window.DME_DOC_ID === want && document.querySelectorAll("#rail .tool").length >= 14, { timeout: 15000 }, id);
     await sleep(400);
     return editorState(page);
   };
@@ -289,7 +289,7 @@ const patterns = async ([a, b]) => {
   const again = await open(a, "push");
   check(`pattern ${a} again: its own card and id`, again.title === first.title && again.holes === first.holes && (await save()) === a, again.title);
   await page.evaluate(() => window.next.router.push("/"));
-  await page.waitForFunction(() => window.DME_DOC_ID === undefined && document.querySelectorAll("#rail button").length >= 14, { timeout: 15000 });
+  await page.waitForFunction(() => window.DME_DOC_ID === undefined && document.querySelectorAll("#rail .tool").length >= 14, { timeout: 15000 });
   await sleep(400);
   check("back on the plain editor: saving creates a new pattern, not an update", (await save()) === null);
   check("patterns: nothing reported by the browser", problems.length === 0, problems.join(" | "));

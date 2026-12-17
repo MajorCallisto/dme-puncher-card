@@ -34,6 +34,12 @@ header .machine{font-size:13px;font-weight:500;padding:6px 14px;border-radius:va
 .focusbtn{margin-left:auto;width:38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:var(--blue);background:var(--panel);box-shadow:var(--shadow);transition:background .2s}
 .focusbtn:hover{background:rgba(91,194,244,.28)}
 #app.focus .focusbtn{background:var(--yellow);color:var(--text)}
+/* Focus mode, over 900px (on a phone the same button opens the panels sheet instead): everything but the card and this
+   button goes. The button stays in the top right corner. Toasts still show, since they report what just happened. */
+@media (min-width:901px){
+  #app.focus>header>:not(.focusbtn),#app.focus .hint,#app.focus .ctxbar,#app.focus .zoom{visibility:hidden;opacity:0;pointer-events:none}
+  #app.focus .focusbtn{position:fixed;top:20px;right:20px;z-index:20}
+}
 header .stats{display:flex;gap:10px;font-variant-numeric:tabular-nums}
 header .stat{display:flex;align-items:baseline;gap:6px;padding:6px 14px;border-radius:var(--pill);background:var(--panel);box-shadow:var(--shadow)}
 header .stat b{font-size:17px;font-weight:600;color:var(--blue)}
@@ -49,6 +55,19 @@ header .name:focus{border-color:var(--skyl)}
 .tool.on{background:var(--yellow);color:var(--text)}
 .rail hr{border:0;border-top:1px solid var(--line-strong);margin:4px 8px}
 .tool.yellow{color:var(--blue)}
+/* The marquee and lasso share a rail button; the corner triangle opens their flyout (also a long press or right-click). */
+.toolgrp{position:relative;display:flex;flex:0 0 auto}
+.flytrig{position:absolute;right:0;bottom:0;width:14px;height:14px;padding:2px;border-radius:4px;display:flex;align-items:flex-end;justify-content:flex-end;color:var(--blue)}
+.flytrig svg{width:6px;height:6px;fill:currentColor}
+.flytrig:hover{background:rgba(91,194,244,.28)}
+.flyout{position:fixed;z-index:40;display:flex;flex-direction:column;gap:2px;min-width:180px;padding:6px;border-radius:12px;background:#fff;box-shadow:var(--shadow)}
+.flyout[hidden]{display:none}
+.flyout button{display:flex;align-items:center;gap:10px;height:36px;padding:0 10px;border-radius:8px;color:var(--blue);font-size:13px;font-weight:500;text-align:left}
+.flyout button svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.flyout button:hover{background:rgba(91,194,244,.22)}
+.flyout button[aria-checked=true]{background:var(--yellow);color:var(--text)}
+.flyout kbd{margin-left:auto;font:inherit;font-size:11px;opacity:.6}
+@media (max-width:900px){.flytrig{width:18px;height:18px}.flyout button{height:44px}}
 
 .stage{position:relative;overflow:auto;padding:0;scrollbar-width:none}
 .board{padding:60px 45vw 45vh 45vw;width:max-content}
@@ -79,6 +98,7 @@ header .name:focus{border-color:var(--skyl)}
 .card .faint{fill:#b1a99a}
 .hole{fill:#000;transform-box:fill-box;transform-origin:center;animation:punch .45s var(--ease) both}
 .rim{pointer-events:none}
+.card.moving .hole{animation:none} /* holes being dragged with a selection follow it without punching in afresh at every cell */
 
 /* scoped to the card: .btn.ghost (the share dialog's Close) must stay clickable */
 .card .ghost{fill:rgba(0,169,239,.22);stroke:var(--sky);stroke-width:.06;stroke-dasharray:.18 .12;pointer-events:none}
@@ -86,8 +106,16 @@ header .name:focus{border-color:var(--skyl)}
 .ring{fill:none;stroke:var(--gold);stroke-width:.12;transform-box:fill-box;transform-origin:center;animation:ripple .8s ease-out forwards;pointer-events:none}
 .vecline{fill:none;stroke:var(--mid);stroke-width:.07;stroke-dasharray:.3 .18;animation:march 1.6s linear infinite;opacity:.75;stroke-linejoin:round}
 .vecline.sel{stroke:var(--orange);stroke-width:.11;opacity:1}
+.vecline.inv{stroke:var(--navy);stroke-dasharray:.06 .16;stroke-linecap:round;stroke-width:.1;fill:rgba(0,45,114,.07);opacity:.9}
+.vecline.inv.sel{stroke:var(--orange);fill:rgba(255,163,0,.08)}
+/* Direct select and Convert point: anchors are squares (filled when selected), handles are dots on thin lines. */
+.anchor{fill:#fff;stroke:var(--mid);stroke-width:1.3;vector-effect:non-scaling-stroke}
+.anchor.on{fill:var(--mid)}
+.hline{stroke:var(--mid);stroke-width:1;vector-effect:non-scaling-stroke;pointer-events:none}
+.hdot{fill:var(--mid);stroke:#fff;stroke-width:1;vector-effect:non-scaling-stroke}
 .handle{fill:var(--yellow);stroke:#fff;stroke-width:.08}
-.marq{fill:rgba(255,220,0,.18);stroke:var(--orange);stroke-width:.1;stroke-dasharray:.4 .25;animation:march 1.2s linear infinite;rx:.3}
+.marq{fill:rgba(255,220,0,.18);stroke:var(--orange);stroke-width:.1;stroke-dasharray:.4 .25;animation:march 1.2s linear infinite;rx:.3;stroke-linejoin:round;pointer-events:none}
+.lasso{fill:rgba(255,220,0,.12);stroke:var(--orange);stroke-width:.08;stroke-dasharray:.3 .2;stroke-linejoin:round;stroke-linecap:round;pointer-events:none}
 .zoom{display:flex;align-items:center;gap:2px;padding:3px;background:var(--panel);border-radius:var(--pill);backdrop-filter:blur(6px);box-shadow:var(--shadow)}
 .zoom button{width:36px;height:36px;border-radius:50%;font-size:17px;font-weight:500;color:var(--blue);transition:background .2s}
 .zoom button:hover{background:rgba(91,194,244,.28)}
@@ -125,14 +153,22 @@ label.c input{accent-color:var(--blue)}
 .btn{display:inline-flex;align-items:center;gap:10px;padding:11px 20px;font-size:14px;font-weight:500;border-radius:var(--pill);border:1px solid var(--line-strong);background:#fff;color:var(--text);transition:transform .25s var(--ease),background .2s,box-shadow .25s}
 .btn:hover{background:rgba(91,194,244,.22);transform:translateY(-1px);box-shadow:var(--shadow)}
 .btn.primary{background:var(--yellow);border-color:var(--yellow)}
+.btn[hidden]{display:none} /* .btn's display would otherwise beat the hidden attribute (Save to library showed with no library) */
 .btn.primary:hover{background:var(--lemon)}
 .layers{display:flex;flex-direction:column;gap:4px}
 .layer{display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:var(--rs);font-size:13px;background:rgba(255,255,255,.6);transition:background .2s}
 .layer:hover{background:rgba(91,194,244,.16)}
 .layer.sel{background:rgba(255,220,0,.3)}
-.layer .nm{flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.layer button{padding:2px 6px;color:var(--blue);border-radius:50%}
-.layer button:hover{background:rgba(0,76,155,.1)}
+/* Row controls are rounded rectangles, like the tool buttons, so their hover fill and focus ring follow the control's
+   shape (a 50% radius used to turn the wide name button into an ellipse). The row's own hover shows behind the name. */
+.layer .nm{flex:1;min-width:0;padding:2px 6px;margin-left:-6px;border-radius:6px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.layer .ic{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 6px;color:var(--blue);border-radius:6px}
+.layer .ic:hover{background:rgba(0,76,155,.1)}
+.layer .ic svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7}
+.layer .ic[aria-pressed=true]{background:var(--yellow);color:var(--text)}
+/* An inverted layer clears holes: its name is set in italics with a note, and its outline on the card is dotted. */
+.layer.inv .nm{font-style:italic}
+.layer.inv .nm::after{content:" · inverted";font-style:normal;color:#555;font-size:12px}
 .props{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin-top:14px;padding-top:14px;border-top:1px dashed var(--line-strong)}
 .props label.f input{width:100%}
 .props .full{grid-column:1/-1}

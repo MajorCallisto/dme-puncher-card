@@ -53,6 +53,8 @@ export const parseTiling = (v: unknown): Tiling | null => {
 };
 
 const isPoint = (v: unknown) => isObject(v) && isNum(v.x) && isNum(v.y);
+/** A path point: an anchor with optional Bézier handles (`in`, `out`). Points saved before handles existed have neither. */
+const isAnchor = (v: unknown) => isPoint(v) && optional((v as Record<string, unknown>).in, isPoint) && optional((v as Record<string, unknown>).out, isPoint);
 const isTransform = (v: unknown) => isObject(v) && isNum(v.x) && isNum(v.y) && isNum(v.scaleX) && isNum(v.scaleY) && isNum(v.rotation);
 
 /** One vector layer exactly as the editor builds it (see `base()` and the tools in src/editor/engine.js). */
@@ -60,9 +62,11 @@ export const isLayer = (v: unknown): boolean => {
   if (!isObject(v)) return false;
   if (!isText(v.id, 64) || !isText(v.name, 200) || !isBool(v.visible) || !isBool(v.fill) || !isBool(v.stroke)) return false;
   if (!isNum(v.strokeWidth) || !isTransform(v.transform)) return false;
+  // inverted: the layer clears holes instead of punching them. Missing (every pattern saved before it existed) means normal.
+  if (!optional(v.inverted, isBool)) return false;
   switch (v.kind) {
     case "path":
-      return Array.isArray(v.points) && v.points.length <= 5000 && v.points.every(isPoint) && optional(v.closed, isBool);
+      return Array.isArray(v.points) && v.points.length <= 5000 && v.points.every(isAnchor) && optional(v.closed, isBool);
     case "rect":
       return isNum(v.w) && isNum(v.h);
     case "ellipse":

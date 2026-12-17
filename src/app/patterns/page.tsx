@@ -1,14 +1,14 @@
 import Link from "next/link";
-import { sanityClient, sanityConfigured } from "@sanity-root/client";
+import { libraryConfigured, sanityClient } from "@sanity-root/client";
 
 export const revalidate = 0;
 
 type Row = { _id: string; title: string; _updatedAt: string };
 
-export default async function Patterns() {
+const Patterns = async () => {
   let rows: Row[] = [];
   try {
-    if (sanityConfigured) rows = await sanityClient.fetch<Row[]>(`*[_type == "pattern"] | order(_updatedAt desc){_id, title, _updatedAt}`);
+    if (libraryConfigured) rows = await sanityClient.fetch<Row[]>(`*[_type == "pattern"] | order(_updatedAt desc){_id, title, _updatedAt}`);
   } catch {
     rows = [];
   }
@@ -16,7 +16,8 @@ export default async function Patterns() {
     <main className="mx-auto max-w-3xl px-6 py-12 font-[Inter,Arial,sans-serif]">
       <div className="mb-3 h-3 w-3 rounded-full bg-[#ffdc00] shadow-[0_0_0_6px_rgba(255,220,0,.25)]" />
       <h1 className="mb-8 text-3xl font-medium">Pattern library</h1>
-      {rows.length === 0 && <p>Nothing saved yet, or Sanity isn’t configured. See the README.</p>}
+      {!libraryConfigured && <p>The library isn’t set up.</p>}
+      {libraryConfigured && rows.length === 0 && <p>Nothing saved yet.</p>}
       <ul className="flex flex-col gap-2">
         {rows.map((r) => (
           <li key={r._id}>
@@ -30,4 +31,6 @@ export default async function Patterns() {
       <p className="mt-8"><Link href="/" className="underline underline-offset-4">Back to the editor</Link></p>
     </main>
   );
-}
+};
+
+export default Patterns;

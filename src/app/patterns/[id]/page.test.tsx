@@ -2,7 +2,7 @@ import { isValidElement, type ReactElement } from "react";
 import type { PatternDoc } from "@/lib/pattern";
 
 const mockFetch = jest.fn();
-const mockSanity = { configured: true };
+const mockSanity = { configured: true, library: true };
 const mockNotFound = jest.fn(() => {
   throw new Error("NOT_FOUND");
 });
@@ -13,6 +13,9 @@ jest.mock("@sanity-root/client", () => ({
   sanityClient: { fetch: mockFetch },
   get sanityConfigured() {
     return mockSanity.configured;
+  },
+  get libraryConfigured() {
+    return mockSanity.library;
   },
 }));
 jest.mock("@/components/Editor", () => ({ __esModule: true, default: () => null }));
@@ -38,7 +41,14 @@ describe("/patterns/[id]", () => {
   });
   beforeEach(() => {
     mockSanity.configured = true;
+    mockSanity.library = true;
     mockFetch.mockResolvedValue(stored);
+  });
+
+  it("offers Save to library only when the library can save", async () => {
+    expect(((await open("abc123")) as ReactElement<{ library: boolean }>).props.library).toBe(true);
+    mockSanity.library = false; // readable, but no write token
+    expect(((await open("abc123")) as ReactElement<{ library: boolean }>).props.library).toBe(false);
   });
 
   it("always loads the pattern fresh", () => {
