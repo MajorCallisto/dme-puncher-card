@@ -29,3 +29,26 @@ export const toolKeyLabel = (tool: string): string | undefined => {
   if (!k) return undefined;
   return k !== k.toLowerCase() ? `Shift+${k}` : k.toUpperCase();
 };
+
+/**
+ * Commands on shapes, Illustrator style. `mod` is Ctrl, or ⌘ on a Mac; the key handlers accept either. Arrow keys,
+ * Delete, Escape and the Ctrl+C / X / V / D clipboard keys are handled where they always were (see the engine).
+ */
+export type Command = "selectAll" | "deselect" | "forward" | "backward" | "front" | "back";
+export const COMMAND_KEYS: Readonly<Record<Command, string>> = {
+  selectAll: "Ctrl+A", deselect: "Ctrl+Shift+A", forward: "Ctrl+]", backward: "Ctrl+[", front: "Ctrl+Shift+]", back: "Ctrl+Shift+[",
+};
+
+/**
+ * The command a key press asks for, or undefined. `code` (KeyboardEvent.code) is used for the brackets, because Shift turns
+ * "]" into "}" on most layouts; `key` covers the letters.
+ */
+export const commandForKey = (e: { key: string; code?: string; mod: boolean; shift: boolean; alt: boolean }): Command | undefined => {
+  if (!e.mod || e.alt) return undefined;
+  const k = e.key.toLowerCase();
+  if (k === "a") return e.shift ? "deselect" : "selectAll";
+  const right = e.code === "BracketRight" || e.key === "]" || e.key === "}", left = e.code === "BracketLeft" || e.key === "[" || e.key === "{";
+  if (right) return e.shift ? "front" : "forward";
+  if (left) return e.shift ? "back" : "backward";
+  return undefined;
+};

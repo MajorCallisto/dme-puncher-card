@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { mountEditor } from "@/editor/engine";
 import type { PatternDoc } from "@/lib/pattern";
 import "@/editor/editor.css";
@@ -197,6 +197,19 @@ const TOAST = cx(
 const iconProps = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor" } as const;
 
 /**
+ * Pathfinder shape modes, Illustrator style: a back square (top left) and a front square (bottom right); the filled area is
+ * what punches. Labels and tooltips come from src/editor/pathfinder.ts (the engine sets them); these are the fallbacks.
+ */
+const BACK = "M3.5 3.5h11v11h-11z", FRONT = "M9.5 9.5h11v11h-11z";
+const PF_MODES: { id: string; label: string; icon: ReactNode }[] = [
+  { id: "unite", label: "Unite", icon: <path d="M3.5 3.5h11v6h6v11h-11v-6h-6z" fill="currentColor" /> },
+  { id: "minusFront", label: "Minus front", icon: <><path d="M3.5 3.5h11v6h-5v5h-6z" fill="currentColor" /><path d={FRONT} strokeDasharray="2 1.6" /></> },
+  { id: "intersect", label: "Intersect", icon: <><path d={BACK} /><path d={FRONT} /><path d="M9.5 9.5h5v5h-5z" fill="currentColor" /></> },
+  { id: "exclude", label: "Exclude", icon: <path d={`${BACK} ${FRONT}`} fill="currentColor" fillRule="evenodd" /> },
+  { id: "minusBack", label: "Minus back", icon: <><path d="M14.5 9.5h6v11h-11v-6h5z" fill="currentColor" /><path d={BACK} strokeDasharray="2 1.6" /></> },
+];
+
+/**
  * Mounts the editor. The engine is framework-free DOM + Canvas code; React renders the shell once,
  * hands in an initial pattern when one is loaded from Sanity, and then leaves the DOM to the engine.
  */
@@ -300,6 +313,13 @@ const Editor = ({ initial, library = false }: { initial?: PatternDoc; library?: 
             <button className="chip" data-pen="close">Close shape</button>
             <button className="chip" data-pen="open">Leave open</button>
             <button className="chip" data-pen="cancel">Cancel</button>
+          </div>
+          {/* Touch has no Shift or Ctrl: Select multiple makes each tap add or take away a shape (shown by the engine with the Select tool on phones and for touch). */}
+          <div className={CTX_BAR} id="selbar">
+            <span className="eyebrow" data-selcount>Shapes</span>
+            <button className="chip" data-selbar="multi" aria-pressed="false">Select multiple</button>
+            <button className="chip" data-selbar="all">Select all</button>
+            <button className="chip" data-selbar="none">Deselect</button>
           </div>
           <div className={BOARD} id="board">
             <div className="cardwrap">
@@ -430,6 +450,19 @@ const Editor = ({ initial, library = false }: { initial?: PatternDoc; library?: 
 
           <div className={panel("shape", "[animation-delay:.3s] phone:mt-[18px]")}>
             <h2 className="phone:mb-2.5 phone:text-sm">Layers</h2>
+            {/* Pathfinder: combines the selected shapes into a live compound (the engine enables the buttons and sets their tooltips) */}
+            <h3 className="sub mt-0" id="pfHead">Pathfinder</h3>
+            <div className="pf mb-1" id="pathfinder" role="toolbar" aria-labelledby="pfHead">
+              {PF_MODES.map((m) => (
+                <button key={m.id} className="pfb phone:h-11 phone:w-12" data-pf={m.id} aria-label={m.label} aria-pressed="false" disabled>
+                  <svg {...iconProps} strokeWidth="1.3" aria-hidden="true">{m.icon}</svg>
+                </button>
+              ))}
+              <span className="sep" aria-hidden="true" />
+              <button className="chip" id="pfRelease" disabled title="Put the shapes back as separate layers">Release</button>
+              <button className="chip" id="pfExpand" disabled>Expand</button>
+            </div>
+            <p className="note mb-3 mt-1" id="pfNote" />
             <div className="layers" id="layerList" />
             <div id="props" />
           </div>

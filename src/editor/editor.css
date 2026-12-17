@@ -108,6 +108,10 @@ header .name:focus{border-color:var(--skyl)}
 .vecline.sel{stroke:var(--orange);stroke-width:.11;opacity:1}
 .vecline.inv{stroke:var(--navy);stroke-dasharray:.06 .16;stroke-linecap:round;stroke-width:.1;fill:rgba(0,45,114,.07);opacity:.9}
 .vecline.inv.sel{stroke:var(--orange);fill:rgba(255,163,0,.08)}
+/* Shapes inside a Pathfinder compound: fainter outlines, since the holes show the combined result. */
+.vecline.cmp{opacity:.45}
+.vecline.cmp.sel{opacity:.9}
+.selitem{fill:none;stroke:var(--orange);stroke-width:1;vector-effect:non-scaling-stroke;stroke-dasharray:2 2;opacity:.7;pointer-events:none}
 /* Direct select and Convert point: anchors are squares (filled when selected), handles are dots on thin lines. */
 .anchor{fill:#fff;stroke:var(--mid);stroke-width:1.3;vector-effect:non-scaling-stroke}
 .anchor.on{fill:var(--mid)}
@@ -169,6 +173,20 @@ label.c input{accent-color:var(--blue)}
 /* An inverted layer clears holes: its name is set in italics with a note, and its outline on the card is dotted. */
 .layer.inv .nm{font-style:italic}
 .layer.inv .nm::after{content:" · inverted";font-style:normal;color:#555;font-size:12px}
+/* Pathfinder compounds in the list: the compound's row has a show/hide button and its mode; its shapes follow, indented. */
+.layer.child{margin-left:calc(var(--lvl,1) * 18px);background:rgba(255,255,255,.42)}
+.layer.child.sel{background:rgba(255,220,0,.3)}
+.layer .tog svg{transition:transform .2s var(--ease)}
+.layer .tog[aria-expanded=true] svg{transform:rotate(90deg)}
+.layer .mode{flex:0 0 auto;font-size:11px;font-weight:500;padding:1px 8px;border-radius:var(--pill);background:rgba(91,194,244,.28);color:var(--text);white-space:nowrap}
+/* The Pathfinder panel: Illustrator-style shape mode buttons, then Release and Expand. */
+.pf{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.pf .pfb{flex:0 0 auto;width:42px;height:38px;display:inline-flex;align-items:center;justify-content:center;border-radius:9px;border:1px solid var(--line-strong);background:#fff;color:var(--blue);transition:background .2s,border-color .2s}
+.pf .pfb svg{width:24px;height:24px}
+.pf .pfb:hover:not(:disabled){background:rgba(91,194,244,.22)}
+.pf .pfb[aria-pressed=true]{background:var(--yellow);border-color:var(--yellow);color:var(--text)}
+.pf .pfb:disabled,.chip:disabled{opacity:.4;cursor:default;transform:none}
+.pf .sep{width:1px;align-self:stretch;margin:2px 4px;background:var(--line-strong)}
 .props{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin-top:14px;padding-top:14px;border-top:1px dashed var(--line-strong)}
 .props label.f input{width:100%}
 .props .full{grid-column:1/-1}
